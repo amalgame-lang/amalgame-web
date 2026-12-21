@@ -81,7 +81,7 @@ public class Session {
 
     public Session(string id) {
         this.Id        = id
-        this.Data      = new Map<string, string>()
+        @c { self->Data = amalgame_nh_small_map(4); }   // v0.43.0: small table
         this.CreatedAt = 0
         this.TouchedAt = 0
         this.MaxAgeSec = 86400

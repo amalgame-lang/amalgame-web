@@ -555,7 +555,8 @@ public class WebApp {
             // Shallow-copy query params (already parsed by the
             // HTTP layer). Handlers reach them via ctx.Query.Get()
             // or the helper ctx.QueryParam("name").
-            if (req.Query != null) {
+            // v0.43.0: skip when empty — Keys() allocates a list per request.
+            if (req.Query != null && req.Query.Size() > 0) {
                 let qkeys: List<string> = req.Query.Keys()
                 let qn: int = qkeys.Count()
                 for qi in 0..qn {
@@ -568,14 +569,19 @@ public class WebApp {
             // call + N Get()s for typical app-config Maps with a
             // handful of entries). Once ctx.State is populated, the
             // handler runs without holding the lock.
-            Threading.MutexLock(this.StateMu)
-            let keys: List<string> = this.State.Keys()
-            let kn: int = keys.Count()
-            for i in 0..kn {
-                let k: string = keys.Get(i)
-                ctx.State.Set(k, this.State.Get(k))
+            // v0.43.0: most apps keep no shared state — skip the lock and
+            // the Keys() list then. Size() is a plain field read; a racing
+            // writer that adds the first entry is seen on the next request.
+            if (this.State.Size() > 0) {
+                Threading.MutexLock(this.StateMu)
+                let keys: List<string> = this.State.Keys()
+                let kn: int = keys.Count()
+                for i in 0..kn {
+                    let k: string = keys.Get(i)
+                    ctx.State.Set(k, this.State.Get(k))
+                }
+                Threading.MutexUnlock(this.StateMu)
             }
-            Threading.MutexUnlock(this.StateMu)
             // v0.20.0: load the session from the request cookie before
             // the handler runs, so ctx.Session is live for read/write.
             if (this.SessionEnabled) {

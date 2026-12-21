@@ -39,14 +39,16 @@ public class WebContext {
     public CspNonce:  string
 
     public WebContext() {
-        this.Params    = new Map<string, string>()
-        this.State     = new Map<string, string>()
+        // v0.43.0: small tables — dispatch replaces Params with the
+        // route match and only fills State / Query when non-empty.
+        @c { self->Params = amalgame_nh_small_map(2); }
+        @c { self->State = amalgame_nh_small_map(4); }
         this.Session   = null
         this.RequestId = ""
         this.Body      = ""
         this.Method    = ""
         this.Path      = ""
-        this.Query     = new Map<string, string>()
+        @c { self->Query = amalgame_nh_small_map(4); }
         this.Req       = null
         this.CspNonce  = ""
     }

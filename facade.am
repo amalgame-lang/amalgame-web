@@ -114,7 +114,9 @@ public class Route {
     // Split "/users/:id/posts" into ["users", ":id", "posts"].
     // Empty path or "/" → empty list. Leading slash stripped.
     public static List<string> SplitPath(string path) {
-        let parts: List<string> = new List<string>()
+        var parts: List<string> = null
+        // v0.43.0: 8-slot list (the default reserves 64 slots per call).
+        @c { parts = AmalgameList_newWithCapacity(8); }
         let n: int = String_Length(path)
         if (n == 0) { return parts }
         var start: int = 0
@@ -148,7 +150,7 @@ public class RouteMatch {
 
     public RouteMatch(Route r) {
         this.Route  = r
-        this.Params = new Map<string, string>()
+        @c { self->Params = amalgame_nh_small_map(4); }   // v0.43.0: small table
     }
 }
 
@@ -215,6 +217,18 @@ public class Router {
     private static RouteMatch TryMatchOne(Route r, List<string> reqSegs) {
         let rsn: int = r.Segments.Count()
         let qsn: int = reqSegs.Count()
+        // v0.43.0: reject without allocating first — Match() tries every
+        // route of the method in turn, and building a RouteMatch (plus
+        // its params map) for each miss dominated per-request garbage.
+        var k: int = 0
+        while (k < rsn) {
+            let rs: string = r.Segments.Get(k)
+            if (String_StartsWith(rs, "*")) { break }
+            if (k >= qsn) { return null }
+            if (!String_StartsWith(rs, ":") && rs != reqSegs.Get(k)) { return null }
+            k = k + 1
+        }
+        if (k == rsn && k != qsn) { return null }
         let m = new RouteMatch(r)
         var i: int = 0
         while (i < rsn) {
