@@ -74,6 +74,11 @@ public class Session {
     // that happens between Find() and Save().
     public Mu:        AmalgameMutex
 
+    // v0.42.0: the payload this session was decoded from (cookie
+    // stores), "" for a fresh one. SaveSession compares against it and
+    // skips re-signing + Set-Cookie when nothing changed.
+    public Loaded:    string
+
     public Session(string id) {
         this.Id        = id
         this.Data      = new Map<string, string>()
@@ -81,6 +86,7 @@ public class Session {
         this.TouchedAt = 0
         this.MaxAgeSec = 86400
         this.Mu        = Threading.MutexNew()
+        this.Loaded    = ""
     }
 
     public string Get(string key) {

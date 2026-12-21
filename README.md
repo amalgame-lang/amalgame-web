@@ -231,6 +231,17 @@ running on the same machine, a small handler that allocates a string:
 
 Numbers depend on the machine; the load generator shares its CPUs.
 
+### Server GC default (v0.42.0)
+
+`ServeAsync`, `ServeAsyncWith` and `ServeAsyncWorkers` set the garbage
+collector's free-space divisor to 1: the heap grows to about twice the
+live data before a collection, instead of collecting very often and
+scanning every parked fiber's stack each time. On the reference app (one
+process, indexed PostgreSQL read per request) that is about +20 %
+requests/s and p99 16 ms → 11 ms, for ~15 MB more memory per process.
+Opt out with `MOSAIC_GC_DEFAULTS=0`; `GC_FREE_SPACE_DIVISOR` and
+`GC_INITIAL_HEAP_SIZE` (read by the collector) take precedence.
+
 ### Platform support
 
 - **Production:** Linux. `ServeAsync` and `ServeAsyncWorkers` use epoll.
@@ -276,6 +287,10 @@ The snippet above is the manual API. In a `WebApp`, wire a store with
 `WithSession(store)` and the pipeline does the cookie plumbing for you:
 it loads `ctx.Session` from the request cookie before the handler and
 persists it (backend write + `Set-Cookie`) afterwards.
+Since v0.42.0, `SignedCookieSessionStore` sends `Set-Cookie` only when
+the session changed (or when `CookieMaxAge` is set, to slide the
+expiry): an anonymous request or a read that does not touch the
+session gets no cookie and costs no HMAC / AES work.
 
 ```amalgame
 let app = WebApp.New()

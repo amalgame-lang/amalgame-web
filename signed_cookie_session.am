@@ -108,6 +108,7 @@ public class SignedCookieSessionStore implements SessionStore {
         if (!SignedCookieSessionStore.ConstantTimeEqualStr(want_sig, given_sig)) { return null }
         let session = new Session("cookie")
         session.Data = SignedCookieSessionStore.DeserializeData(payload)
+        session.Loaded = payload
         return session
     }
 
@@ -147,6 +148,7 @@ public class SignedCookieSessionStore implements SessionStore {
         let payload: string = Bytes.ToString(res.Plaintext)
         let session = new Session("cookie")
         session.Data = SignedCookieSessionStore.DeserializeData(payload)
+        session.Loaded = payload
         return session
     }
 
@@ -166,7 +168,15 @@ public class SignedCookieSessionStore implements SessionStore {
 
     // Re-encode the (possibly mutated) session into the cookie. No
     // backend write — the cookie IS the storage.
+    // v0.42.0: unchanged session (same data as the cookie the client
+    // sent, or still empty) → no Set-Cookie: the client already holds
+    // it, and re-signing on every request cost HMAC/AES work per hit.
+    // A configured Max-Age still re-sends it (sliding expiry).
     public void SaveSession(Session s, HttpResponse resp) {
+        if (this.CookieMaxAge == 0
+            && SignedCookieSessionStore.SerializeData(s.Data) == s.Loaded) {
+            return
+        }
         resp.SetCookie(this.MakeCookie(s))
     }
 
