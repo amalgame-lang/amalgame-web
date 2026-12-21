@@ -206,7 +206,7 @@ jobs:
           curl -sSL -o amc-archive "$URL"
           mkdir -p amc-install
           if [ "${{ matrix.ext }}" = "zip" ]; then
-            unzip -q amc-archive -d amc-install
+            7z x -y -oamc-install amc-archive > /dev/null   # unzip is gone from the Windows runner image
           else
             tar -xzf amc-archive -C amc-install --strip-components=1
           fi
