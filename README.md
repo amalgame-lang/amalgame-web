@@ -138,8 +138,8 @@ public class Program {
 
 ## Server entry points
 
-`WebApp` exposes seven drop-in serve methods; pick by deployment
-model. The first five speak plain HTTP/1.1; the last two terminate
+`WebApp` exposes eight drop-in serve methods; pick by deployment
+model. The first six speak plain HTTP/1.1; the last two terminate
 TLS in-process (HTTPS, ALPN `http/1.1`) via the cert/key pair you
 provide.
 
@@ -149,7 +149,8 @@ provide.
 | `app.ServeMt(port)` | 1 thread per conn (~8 MB lazy stack) | CPU-bound handlers | all |
 | `app.ServeWith(port, cfg)` | serial + `HttpServerConfig` knobs | keep-alive + size limits | all |
 | `app.ServeMtWith(port, cfg)` | multi-thread + config | the previous default for prod | all |
-| `app.ServeAsync(port)` (v0.12.0) | 1 thread, N fibers (~64 KB / conn) | I/O-bound handlers | Linux only (epoll) |
+| `app.ServeAsync(port)` (v0.12.0) | 1 thread, N fibers (~64 KB / conn) | I/O-bound handlers | Linux (epoll); threads elsewhere |
+| **`app.ServeAsyncWorkers(port, workers)`** (v0.41.0) | **1 process per core, N fibers each** | **production on Linux** | **Linux (epoll); one process elsewhere** |
 | **`app.ServeHttps(port, certPath, keyPath)`** (v0.14.0) | **serial, in-process TLS termination** | **HTTPS dev / single-user** | **all (OpenSSL)** |
 | **`app.ServeHttpsMt(port, certPath, keyPath)`** (v0.14.0) | **1 thread per conn + TLS** | **HTTPS prod (no reverse proxy needed)** | **all (OpenSSL)** |
 
@@ -182,15 +183,62 @@ connections on a 2-core / 4 GB Linux box):
 - **Pick `ServeMtWith` when handlers are CPU-bound.** Async only
   amortises over I/O parks — pure compute can't be overlapped
   on a single OS thread.
-- **`ServeAsync` is Linux-only in v0.12.0** (epoll). kqueue (BSD
-  + macOS) lands in `amalgame-async` v0.2.1, IOCP (Windows) in
-  v0.3; `ServeAsync` will become cross-platform automatically
-  once those backends ship.
+- **Async I/O runs on Linux** (epoll). On macOS and Windows
+  `ServeAsync` serves with threads instead (see Platform support
+  below), so the same code runs for development.
 - HTTP/1.1 keep-alive is on by default (RFC 7230 rules).
 - `HttpServerConfig` knobs (per-conn timeouts, body size limits)
   aren't wired into `ServeAsync` yet — that's `ServeAsyncWith` in
   v0.12.1 once `amalgame-net-http` v0.9.3 ships
   `Http1.ServeAsyncWith`.
+
+### Async on every core: `ServeAsyncWorkers`
+
+`ServeAsync` runs one fiber loop on one core. `ServeAsyncWorkers(port, workers)`
+forks `workers - 1` copies of the process (`workers <= 0`: one per CPU) and
+every process runs its own loop on the same port. net-http sets
+`SO_REUSEPORT` on its listeners, so the kernel spreads connections across
+the processes: no shared accept lock, no new scheduler.
+
+```kotlin
+let app = new WebApp()
+app.Get("/", ctx => HttpResponse.New().Text("hello"))
+app.ServeAsyncWorkers(8080, 0)      // one process per CPU
+```
+
+- **Call it last**, after routes and middlewares, and before starting any
+  thread: `fork()` copies only the calling thread.
+- **Processes share no memory.** Sessions, rate-limit buckets and `/metrics`
+  counters are per process: use `RedisSessionStore` or
+  `SignedCookieSessionStore` for sessions, and sum metrics across workers.
+  If handlers must share in-memory state, use `ServeMtWith` (threads in one
+  process). The async scheduler is per process, so several threads cannot
+  each run their own async loop.
+- **Stopping:** SIGTERM / SIGINT on the parent stops it; it then stops and
+  reaps its workers. On Linux a worker also stops if the parent dies. A
+  crashed worker is not restarted: run the parent under a supervisor
+  (`systemd` `Restart=on-failure`, a container restart policy…).
+
+Measured on one 12-thread Linux machine (WSL2), `wrk -t4 -c128 -d10s`
+running on the same machine, a small handler that allocates a string:
+
+| Server | Requests/s | p50 | p99 |
+|---|---|---|---|
+| `ServeAsync` (1 process) | 15 500 | 8.5 ms | 12.1 ms |
+| `ServeAsyncWorkers(port, 4)` | 47 100 | 2.5 ms | 5.2 ms |
+| `ServeAsyncWorkers(port, 8)` | 56 000 | 2.3 ms | 4.4 ms |
+| `ServeMtWith` | 3 400 | 18.1 ms | 80.4 ms |
+
+Numbers depend on the machine; the load generator shares its CPUs.
+
+### Platform support
+
+- **Production:** Linux. `ServeAsync` and `ServeAsyncWorkers` use epoll.
+- **Development on macOS and Windows:** the same code runs. `ServeAsync`
+  serves with threads (`ServeMtWith`) and prints a warning;
+  `ServeAsyncWorkers` runs a single process on Windows and forks on macOS
+  (each worker then serves with threads).
+- `Serve`, `ServeMt*` and `ServeHttps*` run everywhere.
 
 ## Router matching rules
 

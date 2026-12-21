@@ -38,8 +38,11 @@ public class Program {
             app.ServeAsync(3000)
             // v0.12.2: fiber-driven + config.
             app.ServeAsyncWith(3000, cfg)
+            // v0.41.0: one process per core.
+            app.ServeAsyncWorkers(3000, 0)
+            app.ServeAsyncWorkersWith(3000, 4, cfg)
         }
-        Console.WriteLine("[PASS] WebApp.Serve / ServeMt / ServeWith / ServeMtWith / ServeAsync / ServeAsyncWith link")
+        Console.WriteLine("[PASS] WebApp.Serve / ServeMt / ServeWith / ServeMtWith / ServeAsync / ServeAsyncWith / ServeAsyncWorkers link")
         Console.WriteLine("done")
     }
 }

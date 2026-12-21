@@ -62,6 +62,64 @@ import Amalgame.Net.Http
 import Amalgame.Async
 import Amalgame.DateTime    // monotonic clock for access-log request timing
 
+// v0.41.0: pre-fork helpers behind WebApp.ServeAsyncWorkers. Each worker
+// process binds its own listener on the same port; net-http sets
+// SO_REUSEPORT on every listener, so the kernel spreads connections
+// across the workers. POSIX only: on Windows no worker is forked.
+@c {
+#ifndef _WIN32
+#include <unistd.h>
+#include <signal.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+#endif
+#define AMALGAME_WEB_MAX_WORKERS 256
+static long amalgame_web_children[AMALGAME_WEB_MAX_WORKERS];
+static int  amalgame_web_child_count = 0;
+
+/* Forks workers-1 children (workers <= 0: one per online CPU).
+ * Returns 0 in the parent, the worker index (1..n-1) in a child. */
+static int amalgame_web_prefork(long long workers) {
+#ifdef _WIN32
+    (void) workers;
+    return 0;
+#else
+    long n = workers > 0 ? (long) workers : sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) n = 1;
+    if (n > AMALGAME_WEB_MAX_WORKERS) n = AMALGAME_WEB_MAX_WORKERS;
+    pid_t parent = getpid();
+    fflush(stdout);
+    fflush(stderr);
+    for (long i = 1; i < n; i++) {
+        pid_t pid = fork();
+        if (pid == 0) {
+#ifdef __linux__
+            /* A worker never outlives the parent. */
+            prctl(PR_SET_PDEATHSIG, SIGTERM);
+            if (getppid() != parent) _exit(0);
+#endif
+            amalgame_web_child_count = 0;
+            return (int) i;
+        }
+        if (pid > 0) amalgame_web_children[amalgame_web_child_count++] = (long) pid;
+    }
+    return 0;
+#endif
+}
+
+/* Parent side, once its own loop returns: stop and reap the workers. */
+static void amalgame_web_stop_workers(void) {
+#ifndef _WIN32
+    for (int i = 0; i < amalgame_web_child_count; i++) kill((pid_t) amalgame_web_children[i], SIGTERM);
+    for (int i = 0; i < amalgame_web_child_count; i++) waitpid((pid_t) amalgame_web_children[i], NULL, 0);
+    amalgame_web_child_count = 0;
+#endif
+}
+}
+
 public class WebApp {
     public Routes:          Router
     public Headers:         SecurityHeaders   // null = no security headers
@@ -748,6 +806,50 @@ public class WebApp {
             return app.serveConn(conn)
         }
         return Http1.ServeAsyncWith(port, cfg, handler)
+    }
+
+    // ── v0.41.0: async on every core — one process per core ────────
+    //
+    // ServeAsyncWorkers(port, workers) forks workers-1 copies of the
+    // process (workers <= 0: one per online CPU), then every process
+    // runs its own ServeAsync loop on the same port. net-http sets
+    // SO_REUSEPORT on its listeners, so the kernel spreads incoming
+    // connections across the processes: no shared accept lock and no
+    // new scheduler, each process keeps the single-threaded fiber
+    // model.
+    //
+    // Rules:
+    //   - Call it last, after the routes and middlewares are set up and
+    //     before any thread is started: fork() copies only the calling
+    //     thread.
+    //   - Processes share nothing in memory. In-memory state (sessions,
+    //     rate-limit buckets, /metrics counters) is per process: use
+    //     RedisSessionStore or SignedCookieSessionStore for sessions,
+    //     and sum the metrics across workers.
+    //   - SIGTERM / SIGINT on the parent stops it; the parent then stops
+    //     and reaps its workers. On Linux a worker also stops if the
+    //     parent dies. A crashed worker is not restarted: run the
+    //     parent under a supervisor (systemd Restart=on-failure, …).
+    //   - Linux is the production target (epoll). On Windows no worker
+    //     is forked and this is ServeAsync.
+    public int ServeAsyncWorkers(int port, int workers) {
+        var idx: int = 0
+        @c { idx = amalgame_web_prefork(workers); }
+        let rc = this.ServeAsync(port)
+        if (idx == 0) {
+            @c { amalgame_web_stop_workers(); }
+        }
+        return rc
+    }
+
+    public int ServeAsyncWorkersWith(int port, int workers, cfg: AmalgameNetHttpServerConfig) {
+        var idx: int = 0
+        @c { idx = amalgame_web_prefork(workers); }
+        let rc = this.ServeAsyncWith(port, cfg)
+        if (idx == 0) {
+            @c { amalgame_web_stop_workers(); }
+        }
+        return rc
     }
 }
 
