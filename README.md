@@ -79,6 +79,10 @@ amc package add crypto       # for SignedCookieSessionStore (HMAC)
 amc package add web          # this package
 ```
 
+System libraries (through net-http and tls): `libgc-dev libssl-dev libnghttp2-dev`
+on Debian/Ubuntu — see net-http's README for macOS and MSYS2. Without
+libnghttp2 the link stops at `cannot find -lnghttp2`.
+
 ## v0.1 user pattern
 
 Because we don't have first-class function types yet, route handlers
