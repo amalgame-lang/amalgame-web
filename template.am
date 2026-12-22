@@ -255,7 +255,7 @@ public class Template {
                     } else {
                         let inner: string = String_Trim(String_Substring(src, open + 2, close - (open + 2)))
                         let tagEnd: int = close + 2
-                        let sigil: string = ""
+                        var sigil: string = ""
                         if (String_Length(inner) > 0) { sigil = String_CharAt1(inner, 0) }
 
                         if (sigil == "!") {
