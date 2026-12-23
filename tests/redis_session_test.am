@@ -115,6 +115,32 @@ public class Program {
             Console.WriteLine("[FAIL] MakeCookie attrs wrong")
         }
 
+        // ── 6b. v0.44.0 lazy pipeline session ─────────────────────
+        // A route that ignores the session costs no Redis round-trip,
+        // mints no key and sends no Set-Cookie; a write still persists.
+        let pre: Session = store.Create("sid-test-lazy")
+        pre.Set("uid", "5")
+        store.Save(pre)
+        let app = WebApp.New()
+            .WithSession(store)
+            .Get("/note", (ctx: WebContext) => HttpResponse.New().Text("note"))
+            .Get("/me", (ctx: WebContext) => HttpResponse.New().Text("uid=" + ctx.Session.Get("uid")))
+        let rq1 = new HttpRequest()
+        rq1.Method = "GET"
+        rq1.Path   = "/note"
+        let rn: HttpResponse = app.Handle(rq1)
+        let rq2 = new HttpRequest()
+        rq2.Method = "GET"
+        rq2.Path   = "/me"
+        rq2.Headers.Set("cookie", "mosaic_session=sid-test-lazy")
+        let rm: HttpResponse = app.Handle(rq2)
+        if (!rn.Headers.Has("Set-Cookie") && rm.BodyText == "uid=5" && rm.Headers.Has("Set-Cookie")) {
+            Console.WriteLine("[PASS] pipeline: session-free route skips Redis + Set-Cookie, used session loads")
+        } else {
+            Console.WriteLine("[FAIL] pipeline lazy session: me=" + rm.BodyText)
+        }
+        store.Destroy("sid-test-lazy")
+
         // ── 7. FromMap composes attrs ────────────────────────────
         let cfg = new Map<string, string>()
         cfg.Set("host", "127.0.0.1")

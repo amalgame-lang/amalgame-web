@@ -79,6 +79,20 @@ public class Session {
     // skips re-signing + Set-Cookie when nothing changed.
     public Loaded:    string
 
+    // v0.44.0: lazy pipeline sessions. With WebApp.WithSession, the
+    // pipeline puts a *deferred* Session in ctx.Session (see
+    // Session.Deferred): nothing is read from the store — no cookie
+    // decode, no HMAC / AES check, no Redis round-trip, no session
+    // minted — until the first Get / Set / Has / Delete / Clear /
+    // Resolve. That call loads the store's session (LoadSession) and
+    // every operation then goes to it (Real). A request whose handler
+    // never touches the session costs one small object and gets no
+    // Set-Cookie.
+    public Pending:   bool            // deferred and not loaded yet
+    public Store:     SessionStore    // loader, while Pending
+    public Req:       HttpRequest     // request to load from, while Pending
+    public Real:      Session         // the store's session once loaded (deferred only)
+
     public Session(string id) {
         this.Id        = id
         @c { self->Data = amalgame_nh_small_map(4); }   // v0.43.0: small table
@@ -87,34 +101,95 @@ public class Session {
         this.MaxAgeSec = 86400
         this.Mu        = Threading.MutexNew()
         this.Loaded    = ""
+        this.Pending   = false
+        this.Req       = null
+        this.Real      = null
+    }
+
+    // v0.44.0: the deferred session the WebApp pipeline puts in
+    // ctx.Session. Allocated without its data table and mutex (they
+    // come from the store's session on first use), so an untouched
+    // session costs a single allocation. Until it is loaded, its
+    // Data and Mu are null and Id is "": code that reads those
+    // fields directly must call Resolve() first (the methods do it).
+    public static Session Deferred(SessionStore store, HttpRequest req) {
+        var s: Session = null
+        @c { s = (Amalgame_Web_Session*) GC_MALLOC(sizeof(Amalgame_Web_Session)); }
+        s.Id        = ""
+        s.MaxAgeSec = 86400
+        s.Loaded    = ""
+        s.Pending   = true
+        s.Store     = store
+        s.Req       = req
+        return s
+    }
+
+    // v0.44.0: the session the operations act on. A plain session
+    // returns itself. A deferred one loads the store's session on the
+    // first call (LoadSession: decode + verify the cookie, or a fresh
+    // one), mirrors its fields (Id, Data, Mu, ...) so direct field
+    // reads see them, and returns it. Not thread-safe before the
+    // first load: load it on the request's thread before handing
+    // ctx.Session to other threads.
+    public Session Resolve() {
+        if (this.Pending) {
+            let real: Session = this.Store.LoadSession(this.Req)
+            this.Pending = false
+            this.Real    = real
+            this.Req     = null
+            this.mirror()
+        }
+        if (this.Real != null) { return this.Real }
+        return this
+    }
+
+    // True once a deferred session was loaded (or for a plain one):
+    // the pipeline only saves a session that was used.
+    public bool IsLoaded() { return !this.Pending }
+
+    private void mirror() {
+        let r: Session = this.Real
+        this.Id        = r.Id
+        this.Data      = r.Data
+        this.CreatedAt = r.CreatedAt
+        this.TouchedAt = r.TouchedAt
+        this.MaxAgeSec = r.MaxAgeSec
+        this.Mu        = r.Mu
+        this.Loaded    = r.Loaded
     }
 
     public string Get(string key) {
-        Threading.MutexLock(this.Mu)
+        let t: Session = this.Resolve()
+        Threading.MutexLock(t.Mu)
         var result: string = ""
-        if (this.Data.Has(key)) { result = this.Data.Get(key) }
-        Threading.MutexUnlock(this.Mu)
+        if (t.Data.Has(key)) { result = t.Data.Get(key) }
+        Threading.MutexUnlock(t.Mu)
         return result
     }
     public void Set(string key, string value) {
-        Threading.MutexLock(this.Mu)
-        this.Data.Set(key, value)
-        Threading.MutexUnlock(this.Mu)
+        let t: Session = this.Resolve()
+        Threading.MutexLock(t.Mu)
+        t.Data.Set(key, value)
+        Threading.MutexUnlock(t.Mu)
     }
     public void Delete(string key) {
-        Threading.MutexLock(this.Mu)
-        this.Data.Remove(key)
-        Threading.MutexUnlock(this.Mu)
+        let t: Session = this.Resolve()
+        Threading.MutexLock(t.Mu)
+        t.Data.Remove(key)
+        Threading.MutexUnlock(t.Mu)
     }
     public void Clear() {
-        Threading.MutexLock(this.Mu)
-        this.Data = new Map<string, string>()
-        Threading.MutexUnlock(this.Mu)
+        let t: Session = this.Resolve()
+        Threading.MutexLock(t.Mu)
+        t.Data = new Map<string, string>()
+        Threading.MutexUnlock(t.Mu)
+        if (t != this) { this.Data = t.Data }
     }
     public bool Has(string key) {
-        Threading.MutexLock(this.Mu)
-        let r: bool = this.Data.Has(key)
-        Threading.MutexUnlock(this.Mu)
+        let t: Session = this.Resolve()
+        Threading.MutexLock(t.Mu)
+        let r: bool = t.Data.Has(key)
+        Threading.MutexUnlock(t.Mu)
         return r
     }
 
@@ -267,7 +342,8 @@ public class MemorySessionStore implements SessionStore {
     // The Session is the same object the map holds, so handler
     // mutations are already persisted; we just (idempotently) keep
     // it registered and stamp the id cookie on the response.
-    public void SaveSession(Session s, HttpResponse resp) {
+    public void SaveSession(Session sess, HttpResponse resp) {
+        let s: Session = sess.Resolve()   // v0.44.0: a deferred ctx.Session loads first
         Threading.MutexLock(this.Mu)
         this.Sessions.Set(s.Id, s)
         Threading.MutexUnlock(this.Mu)

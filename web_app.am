@@ -582,10 +582,15 @@ public class WebApp {
                 }
                 Threading.MutexUnlock(this.StateMu)
             }
-            // v0.20.0: load the session from the request cookie before
-            // the handler runs, so ctx.Session is live for read/write.
+            // v0.20.0: ctx.Session is live for read/write in the handler.
+            // v0.44.0: lazily — a deferred Session that loads from the
+            // store (cookie decode + verify, or a fresh session) on its
+            // first use, so a handler that never touches the session
+            // costs no store work and gets no Set-Cookie.
+            var lazySession: Session = null
             if (this.SessionEnabled) {
-                ctx.Session = this.SessionCfg.LoadSession(req)
+                lazySession = Session.Deferred(this.SessionCfg, req)
+                ctx.Session = lazySession
             }
             // v0.32.0: per-request CSP nonce. Generate before the handler
             // so it can stamp <script nonce="..."> / pass ctx.CspNonce to
@@ -603,8 +608,17 @@ public class WebApp {
             }
             // Persist any handler mutations (backend write + Set-Cookie)
             // before the response-side middlewares stamp the rest.
+            // v0.44.0: only a session that was used (loaded) is saved; a
+            // session the handler swapped in is saved as before.
             if (this.SessionEnabled) {
-                this.SessionCfg.SaveSession(ctx.Session, resp)
+                let cur: Session = ctx.Session
+                if (cur != null) {
+                    if (cur != lazySession) {
+                        this.SessionCfg.SaveSession(cur, resp)
+                    } else if (lazySession.IsLoaded()) {
+                        this.SessionCfg.SaveSession(lazySession.Resolve(), resp)
+                    }
+                }
             }
         }
 

@@ -289,12 +289,28 @@ Session ids should be 256-bit random tokens in production (use
 
 The snippet above is the manual API. In a `WebApp`, wire a store with
 `WithSession(store)` and the pipeline does the cookie plumbing for you:
-it loads `ctx.Session` from the request cookie before the handler and
-persists it (backend write + `Set-Cookie`) afterwards.
+it loads `ctx.Session` from the request cookie and persists it (backend
+write + `Set-Cookie`) after the handler.
 Since v0.42.0, `SignedCookieSessionStore` sends `Set-Cookie` only when
 the session changed (or when `CookieMaxAge` is set, to slide the
 expiry): an anonymous request or a read that does not touch the
 session gets no cookie and costs no HMAC / AES work.
+
+Since v0.44.0 the session is **lazy**: `ctx.Session` is a deferred
+`Session` that loads from the store (cookie decode + signature / AEAD
+check, Redis or memory lookup, or a fresh session) on its first
+`Get` / `Set` / `Has` / `Delete` / `Clear`. A handler that never uses
+the session costs one small object: no store work, no session minted
+(`MemorySessionStore` / `RedisSessionStore` no longer create an entry
+per cookieless request), and no `Set-Cookie`. A session that is used
+is saved exactly as before. Two consequences:
+
+- Code that reads `ctx.Session`'s fields directly (`Id`, `Data`, ...)
+  must use it first, or call `ctx.Session.Resolve()`, which loads it
+  and returns the store's session. Until then `Data` is null and `Id`
+  is `""`. The methods above do this for you.
+- The cookie expiry (`CookieMaxAge`) and the Redis TTL slide only on
+  requests that use the session, not on every request.
 
 ```amalgame
 let app = WebApp.New()
@@ -317,8 +333,9 @@ by all three stores, so you swap storage without touching handlers:
 - **`SignedCookieSessionStore`** — stateless: the (optionally AES-GCM
   encrypted) cookie *is* the storage. Zero ops, scales horizontally.
 
-`ctx.Session` is never null when sessions are enabled — returning
-visitors get their existing session, everyone else a fresh empty one.
+`ctx.Session` is never null when sessions are enabled — once used,
+returning visitors get their existing session, everyone else a fresh
+empty one.
 `SessionStore` exposes exactly two pipeline operations:
 `LoadSession(req) -> Session` and `SaveSession(session, resp)`.
 

@@ -174,7 +174,8 @@ public class RedisSessionStore implements SessionStore {
 
     // Serialise + write the session to Redis with the configured
     // TTL. Returns false on connection or write failure.
-    public bool Save(Session s) {
+    public bool Save(Session sess) {
+        let s: Session = sess.Resolve()   // v0.44.0: a deferred ctx.Session loads first
         let key: string = this.KeyPrefix + ":" + s.Id
         let payload: string = RedisSessionStore.SerializeData(s.Data)
         Threading.MutexLock(this.Mu)
@@ -204,7 +205,8 @@ public class RedisSessionStore implements SessionStore {
 
     // Write the (mutated) session back to Redis with its TTL and
     // stamp the id cookie on the response.
-    public void SaveSession(Session s, HttpResponse resp) {
+    public void SaveSession(Session sess, HttpResponse resp) {
+        let s: Session = sess.Resolve()   // v0.44.0: a deferred ctx.Session loads first
         this.Save(s)
         resp.SetCookie(this.MakeCookie(s.Id))
     }
