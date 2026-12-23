@@ -422,6 +422,7 @@ build_and_run cors_test                  tests/cors_test.am
 build_and_run rate_limit_test            tests/rate_limit_test.am
 build_and_run csrf_test                  tests/csrf_test.am
 build_and_run web_app_test               tests/web_app_test.am
+build_and_run lazy_session_test          tests/lazy_session_test.am
 build_and_run observability_test         tests/observability_test.am
 build_and_run validation_test            tests/validation_test.am
 build_and_run host_guard_test            tests/host_guard_test.am

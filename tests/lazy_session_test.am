@@ -1,0 +1,218 @@
+// Unit tests for lazy pipeline sessions (v0.44.0).
+//
+// With WebApp.WithSession(store), ctx.Session is a deferred Session:
+// the store is only consulted (cookie decode + signature check,
+// Redis / memory lookup, new session minted) when the handler uses
+// the session. Verifies:
+//   - a route that ignores the session gets no Set-Cookie, with or
+//     without a (valid) session cookie, and mints nothing server-side;
+//   - login → a session-free route → a route reading the user id
+//     keeps the session data intact;
+//   - a write sends Set-Cookie, logout (Clear) clears the session;
+//   - ctx.Session is never null and its fields are mirrored once used.
+
+namespace Tests
+
+import Amalgame.Collections
+import Amalgame.String
+import Amalgame.Net.Http
+import Amalgame.Web
+
+public class Program {
+    // "mosaic_session=<value>" from a response's Set-Cookie, or "".
+    public static string CookiePair(HttpResponse r) {
+        if (!r.Headers.Has("Set-Cookie")) { return "" }
+        let h: string = r.Headers.Get("Set-Cookie")
+        let semi: int = String_IndexOf(h, ";")
+        if (semi < 0) { return h }
+        return String_Substring(h, 0, semi)
+    }
+
+    public static HttpRequest Req(string method, string path, string cookie) {
+        let r = new HttpRequest()
+        r.Method = method
+        r.Path   = path
+        if (String_Length(cookie) > 0) { r.Headers.Set("cookie", cookie) }
+        return r
+    }
+
+    public static void Check(bool ok, string name, string detail) {
+        if (ok) { Console.WriteLine("[PASS] " + name) }
+        else    { Console.WriteLine("[FAIL] " + name + " — " + detail) }
+    }
+
+    public static void Main(string[] args) {
+        Console.WriteLine("amalgame-web — lazy session tests")
+
+        // ── Signed cookie store ───────────────────────────────────
+        let scStore = new SignedCookieSessionStore("lazy-session-test-secret")
+        let app = WebApp.New()
+            .WithSession(scStore)
+            .Post("/login", (ctx: WebContext) => {
+                ctx.Session.Set("uid", "42")
+                return HttpResponse.New().Text("ok")
+            })
+            .Get("/note", (ctx: WebContext) => HttpResponse.New().Text("note"))
+            .Get("/nonnull", (ctx: WebContext) => {
+                if (ctx.Session == null) { return HttpResponse.New().Text("null") }
+                if (ctx.Session.IsLoaded()) { return HttpResponse.New().Text("loaded") }
+                return HttpResponse.New().Text("deferred")
+            })
+            .Get("/me", (ctx: WebContext) => HttpResponse.New().Text("uid=" + ctx.Session.Get("uid")))
+            .Post("/logout", (ctx: WebContext) => {
+                ctx.Session.Clear()
+                return HttpResponse.New().Text("bye")
+            })
+
+        // 1. No cookie, route ignores the session → no Set-Cookie.
+        let r1: HttpResponse = app.Handle(Program.Req("GET", "/note", ""))
+        Program.Check(r1.StatusCode == 200 && r1.BodyText == "note" && !r1.Headers.Has("Set-Cookie"),
+            "signed: no cookie + session-free route → no Set-Cookie",
+            "status=" + String_FromInt(r1.StatusCode) + " cookie=" + Program.CookiePair(r1))
+
+        // 2. ctx.Session is non-null and stays deferred until used.
+        let r2: HttpResponse = app.Handle(Program.Req("GET", "/nonnull", ""))
+        Program.Check(r2.BodyText == "deferred" && !r2.Headers.Has("Set-Cookie"),
+            "signed: ctx.Session non-null, not loaded until used", "body=" + r2.BodyText)
+
+        // 3. A write sends Set-Cookie.
+        let r3: HttpResponse = app.Handle(Program.Req("POST", "/login", ""))
+        let login: string = Program.CookiePair(r3)
+        Program.Check(r3.StatusCode == 200 && String_StartsWith(login, "mosaic_session="),
+            "signed: session write → Set-Cookie", "cookie=" + login)
+
+        // 4. Valid cookie, route ignores the session → no Set-Cookie.
+        let r4: HttpResponse = app.Handle(Program.Req("GET", "/note", login))
+        Program.Check(r4.StatusCode == 200 && !r4.Headers.Has("Set-Cookie"),
+            "signed: valid cookie + session-free route → no Set-Cookie",
+            "cookie=" + Program.CookiePair(r4))
+
+        // 5. login → session-free route → read: the data is intact.
+        let r5: HttpResponse = app.Handle(Program.Req("GET", "/me", login))
+        Program.Check(r5.BodyText == "uid=42" && !r5.Headers.Has("Set-Cookie"),
+            "signed: login → read route → uid intact, read sends no Set-Cookie",
+            "body=" + r5.BodyText + " cookie=" + Program.CookiePair(r5))
+
+        // 6. Logout clears the session: a new cookie whose session is empty.
+        let r6: HttpResponse = app.Handle(Program.Req("POST", "/logout", login))
+        let out: string = Program.CookiePair(r6)
+        let r6b: HttpResponse = app.Handle(Program.Req("GET", "/me", out))
+        Program.Check(String_Length(out) > 0 && out != login && r6b.BodyText == "uid=",
+            "signed: logout → Set-Cookie with a cleared session",
+            "cookie=" + out + " then body=" + r6b.BodyText)
+
+        // 7. Tampered cookie: ignored by a session-free route, read as
+        //    anonymous by a session route (as before).
+        let bad: string = login + "00"
+        let r7a: HttpResponse = app.Handle(Program.Req("GET", "/note", bad))
+        let r7b: HttpResponse = app.Handle(Program.Req("GET", "/me", bad))
+        Program.Check(!r7a.Headers.Has("Set-Cookie") && r7b.BodyText == "uid=" && !r7b.Headers.Has("Set-Cookie"),
+            "signed: tampered cookie → anonymous session, no Set-Cookie",
+            "note-cookie=" + Program.CookiePair(r7a) + " me=" + r7b.BodyText)
+
+        // 8. Encrypted mode: same round trip.
+        let enc = new SignedCookieSessionStore("lazy-session-test-secret").WithEncrypted(true)
+        let appE = WebApp.New()
+            .WithSession(enc)
+            .Post("/login", (ctx: WebContext) => {
+                ctx.Session.Set("uid", "7")
+                return HttpResponse.New().Text("ok")
+            })
+            .Get("/note", (ctx: WebContext) => HttpResponse.New().Text("note"))
+            .Get("/me", (ctx: WebContext) => HttpResponse.New().Text("uid=" + ctx.Session.Get("uid")))
+        let e1: string = Program.CookiePair(appE.Handle(Program.Req("POST", "/login", "")))
+        let e2: HttpResponse = appE.Handle(Program.Req("GET", "/note", e1))
+        let e3: HttpResponse = appE.Handle(Program.Req("GET", "/me", e1))
+        Program.Check(String_Length(e1) > 0 && !e2.Headers.Has("Set-Cookie") && e3.BodyText == "uid=7",
+            "encrypted: login → session-free route (no Set-Cookie) → uid intact",
+            "e1=" + e1 + " me=" + e3.BodyText)
+
+        // 9. Sliding expiry (CookieMaxAge > 0): a route that uses the
+        //    session still re-sends the cookie; one that ignores it does not.
+        let slide = new SignedCookieSessionStore("lazy-session-test-secret").WithCookieMaxAge(3600)
+        let appS = WebApp.New()
+            .WithSession(slide)
+            .Get("/note", (ctx: WebContext) => HttpResponse.New().Text("note"))
+            .Get("/me", (ctx: WebContext) => HttpResponse.New().Text("uid=" + ctx.Session.Get("uid")))
+        let s1: HttpResponse = appS.Handle(Program.Req("GET", "/note", login))
+        let s2: HttpResponse = appS.Handle(Program.Req("GET", "/me", login))
+        Program.Check(!s1.Headers.Has("Set-Cookie") && s2.Headers.Has("Set-Cookie") && s2.BodyText == "uid=42",
+            "signed + Max-Age: used session re-sent (sliding), untouched one not",
+            "note-cookie=" + Program.CookiePair(s1) + " me=" + s2.BodyText)
+
+        // ── Memory store ──────────────────────────────────────────
+        let mem = new MemorySessionStore()
+        let pre: Session = mem.Create("sid-lazy")
+        pre.Set("uid", "9")
+        let appM = WebApp.New()
+            .WithSession(mem)
+            .Get("/note", (ctx: WebContext) => HttpResponse.New().Text("note"))
+            .Get("/me", (ctx: WebContext) => {
+                let uid: string = ctx.Session.Get("uid")
+                return HttpResponse.New().Text("uid=" + uid + " id=" + ctx.Session.Id)
+            })
+            .Post("/login", (ctx: WebContext) => {
+                ctx.Session.Set("uid", "11")
+                return HttpResponse.New().Text("ok")
+            })
+            .Post("/logout", (ctx: WebContext) => {
+                ctx.Session.Clear()
+                return HttpResponse.New().Text("bye")
+            })
+
+        // 10. No cookie + session-free route: nothing minted, no Set-Cookie.
+        let m1: HttpResponse = appM.Handle(Program.Req("GET", "/note", ""))
+        Program.Check(!m1.Headers.Has("Set-Cookie") && mem.Size() == 1,
+            "memory: no cookie + session-free route → no session minted, no Set-Cookie",
+            "size=" + String_FromInt(mem.Size()) + " cookie=" + Program.CookiePair(m1))
+
+        // 11. Valid cookie + session-free route: no Set-Cookie, session unchanged.
+        let m2: HttpResponse = appM.Handle(Program.Req("GET", "/note", "mosaic_session=sid-lazy"))
+        Program.Check(!m2.Headers.Has("Set-Cookie") && mem.Find("sid-lazy").Get("uid") == "9",
+            "memory: valid cookie + session-free route → no Set-Cookie, session unchanged",
+            "cookie=" + Program.CookiePair(m2))
+
+        // 12. A route that uses it: same data, fields mirrored (Id), cookie as before.
+        let m3: HttpResponse = appM.Handle(Program.Req("GET", "/me", "mosaic_session=sid-lazy"))
+        Program.Check(m3.BodyText == "uid=9 id=sid-lazy" && Program.CookiePair(m3) == "mosaic_session=sid-lazy",
+            "memory: used session loads the stored data, Id mirrored, cookie re-stamped",
+            "body=" + m3.BodyText + " cookie=" + Program.CookiePair(m3))
+
+        // 13. Fresh visitor writes: minted, stored, Set-Cookie.
+        let m4: HttpResponse = appM.Handle(Program.Req("POST", "/login", ""))
+        let mc: string = Program.CookiePair(m4)
+        let m5: HttpResponse = appM.Handle(Program.Req("GET", "/me", mc))
+        Program.Check(String_Length(mc) > 0 && mem.Size() == 2 && String_StartsWith(m5.BodyText, "uid=11 id="),
+            "memory: write mints + stores the session, read sees it",
+            "size=" + String_FromInt(mem.Size()) + " body=" + m5.BodyText)
+
+        // 14. Logout clears the stored session's data.
+        let m6: HttpResponse = appM.Handle(Program.Req("POST", "/logout", "mosaic_session=sid-lazy"))
+        Program.Check(m6.Headers.Has("Set-Cookie") && mem.Find("sid-lazy").Get("uid") == ""
+                && !mem.Find("sid-lazy").Has("uid"),
+            "memory: logout clears the stored session", "uid=" + mem.Find("sid-lazy").Get("uid"))
+
+        // ── Handler-supplied session is still saved ───────────────
+        let mem2 = new MemorySessionStore()
+        let appR = WebApp.New()
+            .WithSession(mem2)
+            .Get("/swap", (ctx: WebContext) => {
+                let s: Session = mem2.Create("sid-swapped")
+                s.Set("k", "v")
+                ctx.Session = s
+                return HttpResponse.New().Text("ok")
+            })
+        let w1: HttpResponse = appR.Handle(Program.Req("GET", "/swap", ""))
+        Program.Check(Program.CookiePair(w1) == "mosaic_session=sid-swapped",
+            "a session the handler swaps into ctx.Session is saved", "cookie=" + Program.CookiePair(w1))
+
+        // ── Deferred session handed to store helpers directly ─────
+        let d: Session = Session.Deferred(scStore, Program.Req("GET", "/", login))
+        let enc2: string = scStore.Encode(d)
+        let back: Session = scStore.Decode(enc2)
+        Program.Check(back != null && back.Get("uid") == "42" && d.IsLoaded(),
+            "Encode() of a deferred session loads it first", "enc=" + enc2)
+
+        Console.WriteLine("done")
+    }
+}

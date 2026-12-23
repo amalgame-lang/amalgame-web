@@ -75,7 +75,8 @@ public class SignedCookieSessionStore implements SessionStore {
 
     // ── Encode a Session into a cookie value ─────────
     // Dispatches on Encrypted flag.
-    public string Encode(Session s) {
+    public string Encode(Session sess) {
+        let s: Session = sess.Resolve()   // v0.44.0: a deferred ctx.Session loads first
         let payload: string = SignedCookieSessionStore.SerializeData(s.Data)
         if (this.Encrypted) {
             return this.EncodeEncrypted(payload)
@@ -172,7 +173,8 @@ public class SignedCookieSessionStore implements SessionStore {
     // sent, or still empty) → no Set-Cookie: the client already holds
     // it, and re-signing on every request cost HMAC/AES work per hit.
     // A configured Max-Age still re-sends it (sliding expiry).
-    public void SaveSession(Session s, HttpResponse resp) {
+    public void SaveSession(Session sess, HttpResponse resp) {
+        let s: Session = sess.Resolve()   // v0.44.0: a deferred ctx.Session loads first
         if (this.CookieMaxAge == 0
             && SignedCookieSessionStore.SerializeData(s.Data) == s.Loaded) {
             return
