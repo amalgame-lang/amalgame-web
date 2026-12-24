@@ -133,7 +133,9 @@ public class Session {
     // ctx.Session to other threads.
     public Session Resolve() {
         if (this.Pending) {
-            let real: Session = this.Store.LoadSession(this.Req)
+            var real: Session = null
+            if (this.Req == null) { real = new Session("") }   // AMM proto: detached
+            else { real = this.Store.LoadSession(this.Req) }
             this.Pending = false
             this.Real    = real
             this.Req     = null
@@ -146,6 +148,15 @@ public class Session {
     // True once a deferred session was loaded (or for a plain one):
     // the pipeline only saves a session that was used.
     public bool IsLoaded() { return !this.Pending }
+
+    // AMM phase 7b prototype: called by WebApp.dispatch at the end of the
+    // request. A deferred session still pending must not keep a pointer
+    // to the request (which dies with the request region): it becomes an
+    // empty session of its own on first use, as if the request had
+    // carried no cookie (Resolve).
+    public void Detach() {
+        if (this.Pending) { this.Req = null }
+    }
 
     private void mirror() {
         let r: Session = this.Real

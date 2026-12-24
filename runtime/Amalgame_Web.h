@@ -17,4 +17,19 @@
 
 #include "_runtime.h"
 
+/* AMM phase 7b prototype (branch feature/amm-proto, not released): the
+ * request-lifetime contract. In an AMM prototype build of the reference
+ * server (amc tools/amm-proto/amm_contract.h, force-included), the
+ * request loop of net-http opens one region per request and makes it the
+ * allocation target while framework code that respects the contract runs
+ * (request, context, response, router match, headers). Framework code
+ * that may keep a value beyond the request (sessions, rate limit, logs,
+ * static cache, auth, CSRF, CORS, compression, SSE) and the route handler
+ * (application code) run with the region suspended: their allocations go
+ * to the GC. Everywhere else these macros compile to nothing. */
+#ifndef AMM_FW_SUSPEND
+  #define AMM_FW_SUSPEND()  ((void*) 0)
+  #define AMM_FW_RESUME(s)  ((void) (s))
+#endif
+
 #endif /* AMALGAME_WEB_H */

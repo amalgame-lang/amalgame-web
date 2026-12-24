@@ -285,6 +285,7 @@ public class WebApp {
         let req: HttpRequest = HttpRequest.FromH1Conn(conn)
         let sr: SseRoute = this.matchSse(req.Method, req.Path)
         if (sr != null) {
+            @c { (void) AMM_FW_SUSPEND(); }   // AMM proto: SSE outlives the request
             let sc: SseConn = SseConn.Open(conn)
             let h: Closure<SseConn, int> = sr.Handler
             h(sc)
@@ -381,7 +382,12 @@ public class WebApp {
             let dtMs: int = (DateTime.NowMonotonicNanos() - t0) / 1000000
             this.Obs.Record(final.StatusCode, dtMs)
         }
-        if (logOn) { this.logAccess(req, final, t0) }
+        if (logOn) {
+            var amSvL: int = 0
+            @c { amSvL = (i64)(intptr_t) AMM_FW_SUSPEND(); }
+            this.logAccess(req, final, t0)
+            @c { AMM_FW_RESUME((void*)(intptr_t) amSvL); }
+        }
         return final
     }
 
@@ -460,6 +466,10 @@ public class WebApp {
     private HttpResponse dispatch(HttpRequest req) {
         // 0. Host allow-list. Reject a forged/unknown Host before anything
         // else touches it (cache poisoning / DNS-rebinding / link forgery).
+        // AMM proto: middlewares not audited for the request-lifetime
+        // contract run with the request region suspended (GC).
+        var amSv0: int = 0
+        @c { amSv0 = (i64)(intptr_t) AMM_FW_SUSPEND(); }
         if (this.HostsCfg != null) {
             let badHost: HttpResponse = this.HostsCfg.Check(req)
             if (badHost != null) {
@@ -472,6 +482,7 @@ public class WebApp {
         // Prometheus scrape are never throttled or gated. /metrics is
         // private-by-default (see Observability); an unauthorized caller
         // gets a 404 here, indistinguishable from a missing route.
+        @c { AMM_FW_RESUME((void*)(intptr_t) amSv0); }
         if (this.Obs != null) {
             let obsResp: HttpResponse = this.Obs.Intercept(req)
             if (obsResp != null) {
@@ -479,6 +490,8 @@ public class WebApp {
             }
         }
 
+        var amSv1: int = 0
+        @c { amSv1 = (i64)(intptr_t) AMM_FW_SUSPEND(); }
         // 1. RateLimit. Cheapest reject — go first.
         if (this.Limiter != null) {
             let limited: HttpResponse = this.Limiter.Check(req)
@@ -518,6 +531,7 @@ public class WebApp {
             }
         }
 
+        @c { AMM_FW_RESUME((void*)(intptr_t) amSv1); }
         // 4. Route match + handler. Build a fresh WebContext per
         // request — it carries the path params + a snapshot of the
         // app-level state.
@@ -538,7 +552,10 @@ public class WebApp {
             // Short-circuit with the denial response (401/403) — the
             // handler never runs. Public routes and 404s skip this
             // entirely, so unprotected traffic pays nothing.
+            var amSv2: int = 0
+            @c { amSv2 = (i64)(intptr_t) AMM_FW_SUSPEND(); }
             resp = this.authDeny(req)
+            @c { AMM_FW_RESUME((void*)(intptr_t) amSv2); }
         } else {
             let ctx = new WebContext()
             ctx.Params = m.Params
@@ -587,6 +604,10 @@ public class WebApp {
             // store (cookie decode + verify, or a fresh session) on its
             // first use, so a handler that never touches the session
             // costs no store work and gets no Set-Cookie.
+            // AMM proto: from here to the end of the handler step, the
+            // request region is suspended (session, nonce, handler).
+            var amSv3: int = 0
+            @c { amSv3 = (i64)(intptr_t) AMM_FW_SUSPEND(); }
             var lazySession: Session = null
             if (this.SessionEnabled) {
                 lazySession = Session.Deferred(this.SessionCfg, req)
@@ -619,7 +640,11 @@ public class WebApp {
                         this.SessionCfg.SaveSession(lazySession.Resolve(), resp)
                     }
                 }
+                // AMM proto: a deferred session never used drops its
+                // pointer to the request (it may be kept by the app).
+                if (lazySession != null) { lazySession.Detach() }
             }
+            @c { AMM_FW_RESUME((void*)(intptr_t) amSv3); }
         }
 
         return this.applyResponseMiddlewares(req, resp)
@@ -631,13 +656,19 @@ public class WebApp {
     // so its Vary: Origin sits next to the other headers.
     private HttpResponse applyResponseMiddlewares(HttpRequest req, HttpResponse resp) {
         if (this.CsrfCfg != null) {
+            var amSv4: int = 0
+            @c { amSv4 = (i64)(intptr_t) AMM_FW_SUSPEND(); }
             this.CsrfCfg.EnsureToken(req, resp)
+            @c { AMM_FW_RESUME((void*)(intptr_t) amSv4); }
         }
         if (this.Headers != null) {
             this.Headers.Apply(resp)
         }
         if (this.CorsCfg != null) {
+            var amSv5: int = 0
+            @c { amSv5 = (i64)(intptr_t) AMM_FW_SUSPEND(); }
             this.CorsCfg.Apply(req, resp)
+            @c { AMM_FW_RESUME((void*)(intptr_t) amSv5); }
         }
         // v0.21.0: server-identity advertisement, last. No-op when
         // disabled; handler-set X-Powered-By / Server win.
@@ -647,7 +678,10 @@ public class WebApp {
         // v0.26.0: gzip compression, truly last — it reads the final
         // body + headers and turns BodyText into a gzipped BodyBytes.
         if (this.CompressCfg != null) {
+            var amSv6: int = 0
+            @c { amSv6 = (i64)(intptr_t) AMM_FW_SUSPEND(); }
             this.CompressCfg.Apply(req, resp)
+            @c { AMM_FW_RESUME((void*)(intptr_t) amSv6); }
         }
         // HEAD: identical to GET but MUST NOT carry a message body
         // (RFC 7231 §4.3.2). The full pipeline ran above so the status +
