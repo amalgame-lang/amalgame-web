@@ -1,0 +1,212 @@
+// amalgame-web — WebSocket routes (v0.45.0, #46).
+//
+// A WebSocket endpoint on the app's own port and routes, served by the
+// same worker as the HTTP routes:
+//
+//   app.Ws("/live", ctx => {
+//       if (ctx.Session.Get("user") == "") { return 401 }   // 0 = accept
+//       ctx.State.Set("user", ctx.Session.Get("user"))
+//       return 0
+//   }, ws => {
+//       while (!ws.IsClosed()) {
+//           let msg: string = ws.ReceiveText(30000)
+//           if (ws.TimedOut()) { ws.Ping(); continue }
+//           if (ws.LastStatus() != 0) { break }
+//           ws.SendText(ws.Ctx.State.Get("user") + ": " + msg)
+//       }
+//       return 0
+//   })
+//
+// The upgrade request goes through the normal pipeline (host guard,
+// rate limit, CORS, Protected() auth, session, logging, observability)
+// as a GET route. Its handler is the acceptor: it sees the WebContext
+// (path params, query, cookie session, state) and returns 0 to accept,
+// or an HTTP status (401, 403, 404...) to refuse. Once accepted, the
+// connection is upgraded by amalgame-net-http (WsSessions.UpgradeH1,
+// net-http >= 0.38.0): inside ServeAsync / ServeAsyncWorkers the session
+// runs in the connection's fiber, on the thread servers in its thread.
+// The handler receives a WsContext: the WebSocket (ReceiveText,
+// SendText...) and the WebContext the acceptor saw (ctx.State carries
+// what the acceptor stored). A session cookie the acceptor's session
+// changes produced is sent with the 101.
+//
+// Between the route handler (inside dispatch) and the connection
+// handler (serveConn) the accepted request waits in a small table keyed
+// by the request object, so the pipeline needs no new field.
+
+namespace Amalgame.Web
+
+import Amalgame.Collections
+import Amalgame.String
+import Amalgame.Net.Http
+
+@c {
+    #include <pthread.h>
+    #include <stddef.h>
+    /* Accepted upgrades between dispatch and serveConn: request -> WsPending.
+     * A static array is a GC root, so the pending objects stay alive. */
+    #define AMWEB_WS_SLOTS 1024
+    static void* amweb_ws_keys[AMWEB_WS_SLOTS];
+    static void* amweb_ws_vals[AMWEB_WS_SLOTS];
+    static pthread_mutex_t amweb_ws_mu = PTHREAD_MUTEX_INITIALIZER;
+    static int amweb_ws_put(void* k, void* v) {
+        int ok = 0;
+        pthread_mutex_lock(&amweb_ws_mu);
+        for (int i = 0; i < AMWEB_WS_SLOTS; i++) {
+            if (amweb_ws_keys[i] == k || amweb_ws_keys[i] == NULL) {
+                amweb_ws_keys[i] = k; amweb_ws_vals[i] = v; ok = 1; break;
+            }
+        }
+        pthread_mutex_unlock(&amweb_ws_mu);
+        return ok;
+    }
+    static void* amweb_ws_take(void* k) {
+        void* v = NULL;
+        pthread_mutex_lock(&amweb_ws_mu);
+        for (int i = 0; i < AMWEB_WS_SLOTS; i++) {
+            if (amweb_ws_keys[i] == k) {
+                v = amweb_ws_vals[i]; amweb_ws_keys[i] = NULL; amweb_ws_vals[i] = NULL; break;
+            }
+        }
+        pthread_mutex_unlock(&amweb_ws_mu);
+        return v;
+    }
+}
+
+// A request accepted by a WsRoute and waiting for the connection loop.
+public class WsPending {
+    public Route: WsRoute
+    public Ctx:   WebContext
+
+    public WsPending() { }
+
+    public static WsPending New(WsRoute route, WebContext ctx) {
+        var p: WsPending = new WsPending()
+        p.Route = route
+        p.Ctx   = ctx
+        return p
+    }
+}
+
+public class WsRoute {
+    public Path:     string
+    public Options:  AmalgameWsOptions               // subprotocols, origins, caps; null = defaults
+    public Acceptor: Closure<WebContext, int>        // 0 accept, else an HTTP status
+    public Handler:  Closure<WsContext, int>
+
+    public WsRoute() {
+        this.Path = ""
+    }
+
+    public static WsRoute New(string path, opts: AmalgameWsOptions,
+                              Closure<WebContext, int> acceptor, Closure<WsContext, int> handler) {
+        var r: WsRoute = new WsRoute()
+        r.Path     = path
+        r.Options  = opts
+        r.Acceptor = acceptor
+        r.Handler  = handler
+        return r
+    }
+
+    // Internal header of the marker response the route handler returns
+    // when the acceptor accepts. Never sent: serveConn upgrades instead.
+    public static string MarkerHeader() { return "X-Amalgame-Ws-Upgrade" }
+
+    // The GET route handler: runs the acceptor, parks the accepted
+    // request, returns the marker (101 + internal header) or a refusal.
+    public HttpResponse Accept(WebContext ctx) {
+        let acc: Closure<WebContext, int> = this.Acceptor
+        let st: int = acc(ctx)
+        if (st != 0 && st != 101) {
+            return HttpResponse.New().Status(st).Text(WsRoute.ReasonOf(st))
+        }
+        let p: WsPending = WsPending.New(this, ctx)
+        if (!WsRoute.Park(ctx.Req, p)) {
+            return HttpResponse.New().Status(503).Text("Service Unavailable")
+        }
+        return HttpResponse.New().Status(101).Header(WsRoute.MarkerHeader(), "1")
+    }
+
+    public static string ReasonOf(int st) {
+        if (st == 400) { return "Bad Request" }
+        if (st == 401) { return "Unauthorized" }
+        if (st == 403) { return "Forbidden" }
+        if (st == 404) { return "Not Found" }
+        if (st == 429) { return "Too Many Requests" }
+        if (st == 503) { return "Service Unavailable" }
+        return "Refused"
+    }
+
+    // True for the marker of an accepted upgrade.
+    public static bool IsUpgrade(HttpResponse resp) {
+        return resp.StatusCode == 101 && resp.Headers.Has(WsRoute.MarkerHeader())
+    }
+
+    // Called by serveConn (and MosaicServer) with the marker response:
+    // hands the connection to the WebSocket session. Writes nothing on
+    // `conn` after it.
+    public static int Run(int conn, HttpRequest req, HttpResponse resp) {
+        let p: WsPending = WsRoute.Take(req)
+        if (p == null) {
+            HttpResponse.New().Status(500).Text("Internal Server Error").WriteToH1Conn(conn)
+            return 0
+        }
+        var extra: string = ""
+        if (resp.Headers.Has("Set-Cookie")) {
+            extra = "Set-Cookie: " + resp.Headers.Get("Set-Cookie") + String_FromByte(13) + "\n"
+        }
+        let route: WsRoute = p.Route
+        let ctx: WebContext = p.Ctx
+        let h: Closure<WsContext, int> = route.Handler
+        let wsh = (s: AmalgameWsSession) => {
+            return h(WsContext.New(ctx, s))
+        }
+        var opts: AmalgameWsOptions = route.Options
+        if (opts == null) { opts = WsOptions.New(0) }
+        let rc: int = WsSessions.UpgradeH1(conn, opts, extra, wsh)
+        if (rc < 0) {
+            HttpResponse.New().Status(501).Text("WebSocket is not available on this platform").WriteToH1Conn(conn)
+        }
+        return 0
+    }
+
+    public static bool Park(HttpRequest req, WsPending p) {
+        var ok: bool = false
+        @c { ok = amweb_ws_put((void*) req, (void*) p) ? true : false; }
+        return ok
+    }
+
+    public static WsPending Take(HttpRequest req) {
+        var p: WsPending = null
+        @c { p = amweb_ws_take((void*) req); }
+        return p
+    }
+}
+
+// What a WebSocket route handler receives: the open WebSocket and the
+// WebContext of the upgrade request.
+public class WsContext {
+    public Ctx:  WebContext
+    public Conn: AmalgameWsSession
+
+    public WsContext() { }
+
+    public static WsContext New(WebContext ctx, s: AmalgameWsSession) {
+        var w: WsContext = new WsContext()
+        w.Ctx  = ctx
+        w.Conn = s
+        return w
+    }
+
+    // The next text message; "" on timeout (TimedOut), close or error
+    // (LastStatus != 0). timeoutMs < 0 waits for ever.
+    public string ReceiveText(int timeoutMs) { return WsSession.ReceiveText(this.Conn, timeoutMs) }
+    public bool   TimedOut()                 { return WsSession.TimedOut(this.Conn) }
+    public int    LastStatus()               { return WsSession.LastStatus(this.Conn) }
+    public bool   SendText(string text)      { return WsSession.SendText(this.Conn, text) }
+    public bool   Ping()                     { return WsSession.Ping(this.Conn, "") }
+    public bool   IsClosed()                 { return WsSession.IsClosed(this.Conn) }
+    public void   Close(int code, string reason) { WsSession.Close(this.Conn, code, reason) }
+    public int    Id()                       { return WsSession.Id(this.Conn) }
+    public string Subprotocol()              { return WsSession.Subprotocol(this.Conn) }
+}
