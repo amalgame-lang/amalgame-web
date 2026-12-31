@@ -73,6 +73,21 @@ import Amalgame.Net.Http
     }
 }
 
+// A request accepted by a WsRoute and waiting for the connection loop.
+public class WsPending {
+    public Route: WsRoute
+    public Ctx:   WebContext
+
+    public WsPending() { }
+
+    public static WsPending New(WsRoute route, WebContext ctx) {
+        var p: WsPending = new WsPending()
+        p.Route = route
+        p.Ctx   = ctx
+        return p
+    }
+}
+
 public class WsRoute {
     public Path:     string
     public Options:  AmalgameWsOptions               // subprotocols, origins, caps; null = defaults
@@ -164,20 +179,6 @@ public class WsRoute {
     public static WsPending Take(HttpRequest req) {
         var p: WsPending = null
         @c { p = amweb_ws_take((void*) req); }
-        return p
-    }
-}
-
-public class WsPending {
-    public Route: WsRoute
-    public Ctx:   WebContext
-
-    public WsPending() { }
-
-    public static WsPending New(WsRoute route, WebContext ctx) {
-        var p: WsPending = new WsPending()
-        p.Route = route
-        p.Ctx   = ctx
         return p
     }
 }
