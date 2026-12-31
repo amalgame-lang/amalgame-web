@@ -311,7 +311,10 @@ public class WebApp {
         }
         let resp: HttpResponse = this.Handle(req)
         // v0.45.0: an accepted WebSocket route hands the connection over.
-        if (WsRoute.IsUpgrade(resp)) { return WsRoute.Run(conn, req, resp) }
+        if (WsRoute.IsUpgrade(resp)) {
+            @c { (void) AMM_FW_SUSPEND(); }   // AMM proto: the WebSocket session outlives the request
+            return WsRoute.Run(conn, req, resp)
+        }
         resp.WriteToH1Conn(conn)
         return 0
     }

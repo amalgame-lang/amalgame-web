@@ -252,7 +252,10 @@ public class MosaicServer {
                 return 0
             }
             let resp: HttpResponse = router.Dispatch(host, req)
-            if (WsRoute.IsUpgrade(resp)) { return WsRoute.Run(conn, req, resp) }
+            if (WsRoute.IsUpgrade(resp)) {
+                @c { (void) AMM_FW_SUSPEND(); }   // AMM proto: the WebSocket session outlives the request
+                return WsRoute.Run(conn, req, resp)
+            }
             resp.WriteToH1Conn(conn)
             return 0
         }
@@ -340,7 +343,10 @@ public class MosaicServer {
                 return 0
             }
             let resp: HttpResponse = router.Dispatch(host, req)
-            if (WsRoute.IsUpgrade(resp)) { return WsRoute.Run(conn, req, resp) }
+            if (WsRoute.IsUpgrade(resp)) {
+                @c { (void) AMM_FW_SUSPEND(); }   // AMM proto: the WebSocket session outlives the request
+                return WsRoute.Run(conn, req, resp)
+            }
             resp.WriteToH1Conn(conn)
             return 0
         }
