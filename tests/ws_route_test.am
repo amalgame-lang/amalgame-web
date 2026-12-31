@@ -1,0 +1,119 @@
+// Tests for WebSocket routes (v0.45.0, #46), without a socket: the
+// upgrade request through WebApp.Handle (acceptor, refusal, path params,
+// Protected() auth, the marker and the parked request), plus a link
+// smoke of the Serve launchers with Ws routes. The upgrade itself on a
+// real connection is covered by tests/ws_route_e2e.sh.
+
+namespace Tests
+
+import Amalgame.Collections
+import Amalgame.String
+import Amalgame.Net.Http
+import Amalgame.Web
+
+public class Program {
+    public static HttpRequest Upgrade(string path) {
+        let r = new HttpRequest()
+        r.Method = "GET"
+        r.Path   = path
+        r.Headers.Set("upgrade", "websocket")
+        r.Headers.Set("connection", "Upgrade")
+        return r
+    }
+
+    public static void Main(string[] args) {
+        Console.WriteLine("amalgame-web — WebSocket route tests")
+        var failed: int = 0
+
+        // 1. Accepted: the marker (101 + internal header), the request parked.
+        let app = WebApp.New()
+            .Get("/hello", ctx => HttpResponse.New().Text("hi"))
+            .Ws("/live/:room", (ctx: WebContext) => {
+                if (ctx.Params.Get("room") == "closed") { return 403 }
+                ctx.State.Set("room", ctx.Params.Get("room"))
+                return 0
+            }, (ws: WsContext) => { ws.SendText("x"); return 0 })
+        let req1 = Program.Upgrade("/live/blue")
+        let r1: HttpResponse = app.Handle(req1)
+        let p1: WsPending = WsRoute.Take(req1)
+        if (r1.StatusCode == 101 && WsRoute.IsUpgrade(r1) && p1 != null
+            && p1.Ctx.State.Get("room") == "blue" && p1.Route.Path == "/live/:room") {
+            Console.WriteLine("[PASS] accepted upgrade: marker, parked request, acceptor state")
+        } else {
+            Console.WriteLine("[FAIL] accepted upgrade: status=" + String_FromInt(r1.StatusCode))
+            failed = failed + 1
+        }
+        if (WsRoute.Take(req1) == null) {
+            Console.WriteLine("[PASS] a parked request is taken once")
+        } else {
+            Console.WriteLine("[FAIL] parked request taken twice")
+            failed = failed + 1
+        }
+
+        // 2. Refused by the acceptor: a plain response, nothing parked.
+        let req2 = Program.Upgrade("/live/closed")
+        let r2: HttpResponse = app.Handle(req2)
+        if (r2.StatusCode == 403 && !WsRoute.IsUpgrade(r2) && WsRoute.Take(req2) == null) {
+            Console.WriteLine("[PASS] acceptor refusal -> 403, nothing parked")
+        } else {
+            Console.WriteLine("[FAIL] refusal: status=" + String_FromInt(r2.StatusCode))
+            failed = failed + 1
+        }
+
+        // 3. HTTP routes of the same app are unchanged.
+        let req3 = new HttpRequest()
+        req3.Method = "GET"
+        req3.Path   = "/hello"
+        let r3: HttpResponse = app.Handle(req3)
+        if (r3.StatusCode == 200 && r3.BodyText == "hi" && !WsRoute.IsUpgrade(r3)) {
+            Console.WriteLine("[PASS] HTTP route next to the WebSocket route")
+        } else {
+            Console.WriteLine("[FAIL] HTTP route: " + String_FromInt(r3.StatusCode))
+            failed = failed + 1
+        }
+
+        // 4. Protected(): no credentials -> 401 before the acceptor runs.
+        let basic = new BasicAuth("Admin Area")
+            .WithVerifier((u: string, p: string) => u == "admin" && p == "secret")
+        let app4 = WebApp.New().WithBasicAuth(basic)
+        let seen: List<string> = new List<string>()
+        app4.Protected().Ws("/admin/live", (ctx: WebContext) => { seen.Add("acceptor"); return 0 }, (ws: WsContext) => { return 0 })
+        let req4 = Program.Upgrade("/admin/live")
+        let r4: HttpResponse = app4.Handle(req4)
+        let req5 = Program.Upgrade("/admin/live")
+        req5.Headers.Set("authorization", "Basic YWRtaW46c2VjcmV0")
+        let r5: HttpResponse = app4.Handle(req5)
+        if (r4.StatusCode == 401 && WsRoute.Take(req4) == null
+            && WsRoute.IsUpgrade(r5) && WsRoute.Take(req5) != null && seen.Count() == 1) {
+            Console.WriteLine("[PASS] Protected().Ws: 401 without credentials, accepted with them")
+        } else {
+            Console.WriteLine("[FAIL] Protected().Ws: " + String_FromInt(r4.StatusCode) + " / " + String_FromInt(r5.StatusCode))
+            failed = failed + 1
+        }
+
+        // 5. Link smoke: WsWith + WsContext methods + Serve launchers.
+        if (false) {
+            let opts = WsOptions.New(0)
+            WsOptions.WithProtocols(opts, "chat.v2,chat.v1")
+            let app6 = WebApp.New().WsWith("/chat", opts, (ctx: WebContext) => 0, (ws: WsContext) => {
+                while (!ws.IsClosed()) {
+                    let m: string = ws.ReceiveText(1000)
+                    if (ws.TimedOut()) { ws.Ping(); continue }
+                    if (ws.LastStatus() != 0) { break }
+                    ws.SendText(ws.Subprotocol() + " " + String_FromInt(ws.Id()) + " " + m)
+                }
+                ws.Close(1000, "bye")
+                return 0
+            })
+            app6.ServeAsync(3000)
+            app6.ServeMt(3000)
+            app6.ServeHttps(3443, "cert.pem", "key.pem")
+        }
+        Console.WriteLine("[PASS] Ws routes + Serve launchers link")
+
+        Console.WriteLine("")
+        Console.WriteLine("failed=" + String_FromInt(failed))
+        if (failed > 0) { Console.WriteLine("[FAIL] ws route suite") }
+        else { Console.WriteLine("[PASS] ws route suite") }
+    }
+}

@@ -1,0 +1,47 @@
+// Server side of tests/ws_route_e2e.sh (v0.45.0, #46): an HTTP route and
+// a WebSocket route on the same port.
+//
+//   ws_route_server <port> <async|threads|https> [cert key]
+//
+// GET /hello -> "hello". /live/:room upgrades when ?token=ok (else 401);
+// the session answers "<room>:<msg>" and stops the server on "stop".
+namespace Tests
+
+import Amalgame.Collections
+import Amalgame.String
+import Amalgame.Net.Http
+import Amalgame.Web
+
+public class Program {
+    public static void Main(string[] args) {
+        let port: int = String_ToInt(Args_Get(1))
+        let mode: string = Args_Get(2)
+        let app = WebApp.New()
+            .Get("/hello", ctx => HttpResponse.New().Text("hello"))
+            .Ws("/live/:room", (ctx: WebContext) => {
+                if (ctx.QueryParam("token") != "ok") { return 401 }
+                ctx.State.Set("room", ctx.Params.Get("room"))
+                return 0
+            }, (ws: WsContext) => {
+                while (!ws.IsClosed()) {
+                    let m: string = ws.ReceiveText(2000)
+                    if (ws.TimedOut()) { continue }
+                    if (ws.LastStatus() != 0) { break }
+                    if (m == "stop") {
+                        ws.Close(1000, "bye")
+                        Http1.RequestShutdown()
+                        break
+                    }
+                    ws.SendText(ws.Ctx.State.Get("room") + ":" + m)
+                }
+                return 0
+            })
+        if (mode == "threads") {
+            app.ServeMt(port)
+        } else if (mode == "https") {
+            app.ServeHttpsMt(port, Args_Get(3), Args_Get(4))
+        } else {
+            app.ServeAsync(port)
+        }
+    }
+}

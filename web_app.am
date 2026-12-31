@@ -265,6 +265,24 @@ public class WebApp {
         return this
     }
 
+    // v0.45.0 (#46): a WebSocket endpoint on the app's own port and routes
+    // (see ws_route.am). The upgrade request runs through the pipeline as
+    // a GET route whose handler is `acceptor` (0 accepts, an HTTP status
+    // refuses); `handler` then gets the WebSocket and the WebContext.
+    //   app.Ws("/live", ctx => 0, ws => { ws.SendText("hi"); return 0 })
+    // WsWith takes WsOptions too (subprotocols, origins, message cap...).
+    // Needs net-http >= 0.38.0 (WsSessions.UpgradeH1).
+    public WebApp Ws(string path, Closure<WebContext, int> acceptor, Closure<WsContext, int> handler) {
+        let r: WsRoute = WsRoute.New(path, null, acceptor, handler)
+        this.Routes.Get(path, (ctx: WebContext) => r.Accept(ctx))
+        return this
+    }
+    public WebApp WsWith(string path, opts: AmalgameWsOptions, Closure<WebContext, int> acceptor, Closure<WsContext, int> handler) {
+        let r: WsRoute = WsRoute.New(path, opts, acceptor, handler)
+        this.Routes.Get(path, (ctx: WebContext) => r.Accept(ctx))
+        return this
+    }
+
     // Exact-path GET match against the SSE table; null if none.
     SseRoute matchSse(string method, string path) {
         if (method != "GET") { return null }
@@ -292,6 +310,8 @@ public class WebApp {
             return 0
         }
         let resp: HttpResponse = this.Handle(req)
+        // v0.45.0: an accepted WebSocket route hands the connection over.
+        if (WsRoute.IsUpgrade(resp)) { return WsRoute.Run(conn, req, resp) }
         resp.WriteToH1Conn(conn)
         return 0
     }
@@ -956,6 +976,13 @@ public class ProtectedRoutes {
     public ProtectedRoutes Put(string path, Closure<WebContext, HttpResponse> handler)    { this.App.addProtectedRoute("PUT", path, handler);    return this }
     public ProtectedRoutes Patch(string path, Closure<WebContext, HttpResponse> handler)  { this.App.addProtectedRoute("PATCH", path, handler);  return this }
     public ProtectedRoutes Delete(string path, Closure<WebContext, HttpResponse> handler) { this.App.addProtectedRoute("DELETE", path, handler); return this }
+    // v0.45.0: a WebSocket route behind the auth middleware (the upgrade
+    // is refused with its 401 / 403 before the acceptor runs).
+    public ProtectedRoutes Ws(string path, Closure<WebContext, int> acceptor, Closure<WsContext, int> handler) {
+        let r: WsRoute = WsRoute.New(path, null, acceptor, handler)
+        this.App.addProtectedRoute("GET", path, (ctx: WebContext) => r.Accept(ctx))
+        return this
+    }
 
     // Climb back to the WebApp to resume app-level chaining.
     public WebApp End() { return this.App }

@@ -359,7 +359,7 @@ gcc -O2 -Iruntime -I"$NETHTTP_DIR/runtime" -I"$TLS_DIR/runtime" -I"$ASYNC_DIR/ru
 # (facade.am + sources from amalgame.toml). The compiler treats
 # them all as the same package; we just have to pass each one to
 # both the lib build and the test --external chain.
-WEB_SOURCES="facade.am session.am template.am web_context.am security_headers.am cors.am rate_limit.am login_guard.am csrf.am log_config.am signed_cookie_session.am redis_session.am acme_config.am tls_binding_config.am basic_auth.am jwt_auth.am oauth2.am static.am powered_by.am compress.am sse_route.am host_guard.am observability.am validation.am web_app.am mosaic_server.am"
+WEB_SOURCES="facade.am session.am template.am web_context.am security_headers.am cors.am rate_limit.am login_guard.am csrf.am log_config.am signed_cookie_session.am redis_session.am acme_config.am tls_binding_config.am basic_auth.am jwt_auth.am oauth2.am static.am powered_by.am compress.am sse_route.am ws_route.am host_guard.am observability.am validation.am web_app.am mosaic_server.am"
 WEB_EXTERNAL_FLAGS=""
 for src in $WEB_SOURCES; do
     WEB_EXTERNAL_FLAGS="$WEB_EXTERNAL_FLAGS --external $src"
@@ -410,12 +410,13 @@ build_and_run() {
         -lgc -lm -lz -lssl -lcrypto -lpthread -o "$BUILD_DIR/$name" 2>"$BUILD_DIR/gcc-last.log" || true
     head -10 "$BUILD_DIR/gcc-last.log"
     [ -x "$BUILD_DIR/$name" ] || { echo -e "${RED}${name} build failed${NC}"; exit 1; }
-    "$BUILD_DIR/$name"
+    [ "${3:-}" = "norun" ] || "$BUILD_DIR/$name"
 }
 
 build_and_run template_test              tests/template_test.am
 build_and_run compress_test              tests/compress_test.am
 build_and_run sse_test                   tests/sse_test.am
+build_and_run ws_route_test              tests/ws_route_test.am
 build_and_run router_test                tests/router_test.am
 build_and_run security_headers_test      tests/security_headers_test.am
 build_and_run cors_test                  tests/cors_test.am
@@ -436,5 +437,18 @@ build_and_run tls_binding_config_test    tests/tls_binding_config_test.am
 build_and_run static_test                tests/static_test.am
 build_and_run powered_by_test            tests/powered_by_test.am
 build_and_run webapp_serve_smoke_test    tests/webapp_serve_smoke_test.am
+
+# v0.45.0 (#46): WebSocket routes on a real connection — fibers, threads, HTTPS.
+build_and_run ws_route_server            tests/ws_route_server.am norun
+if command -v python3 >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1; then
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$BUILD_DIR/ws.key" -out "$BUILD_DIR/ws.crt" \
+        -subj "/CN=localhost" >/dev/null 2>&1
+    for m in async:18651 threads:18652 https:18653; do
+        bash tests/ws_route_e2e.sh "$BUILD_DIR/ws_route_server" "${m#*:}" "${m%%:*}" "$BUILD_DIR/ws.crt" "$BUILD_DIR/ws.key" \
+            || { echo -e "${RED}ws route e2e failed (${m%%:*})${NC}"; exit 1; }
+    done
+else
+    echo "[SKIP] ws route e2e (python3 or openssl missing)"
+fi
 
 echo -e "\n${GREEN}All tests completed${NC}"

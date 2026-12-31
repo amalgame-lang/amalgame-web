@@ -255,6 +255,52 @@ Opt out with `MOSAIC_GC_DEFAULTS=0`; `GC_FREE_SPACE_DIVISOR` and
   (each worker then serves with threads).
 - `Serve`, `ServeMt*` and `ServeHttps*` run everywhere.
 
+## WebSocket routes (v0.45.0)
+
+`WebApp.Ws(path, acceptor, handler)` mounts a WebSocket endpoint on the
+same port as the HTTP routes. It needs net-http >= 0.38.0.
+
+```amalgame
+let app = WebApp.New()
+    .Get("/hello", ctx => HttpResponse.New().Text("hello"))
+    .Ws("/live/:room", (ctx: WebContext) => {
+        // Runs before the 101: 0 accepts, any other value is the HTTP
+        // status of the refusal (401, 403, ...).
+        if (ctx.QueryParam("token") != "ok") { return 401 }
+        ctx.State.Set("room", ctx.Params.Get("room"))
+        return 0
+    }, (ws: WsContext) => {
+        while (!ws.IsClosed()) {
+            let m: string = ws.ReceiveText(30000)
+            if (ws.TimedOut()) { continue }
+            if (ws.LastStatus() != 0) { break }
+            ws.SendText(ws.Ctx.State.Get("room") + ": " + m)
+        }
+        return 0
+    })
+app.ServeAsync(8080)
+```
+
+- **Route matching.** The path is matched like a `Get` route.
+- **The acceptor.** It gets the normal `WebContext`: params, query, headers, session and `State`. The middleware pipeline runs first: CORS, host guard, rate limit, `Protected().Ws(...)` for Basic or JWT auth.
+- **Cookies.** A `Set-Cookie` the pipeline adds, such as a new session, goes out on the 101.
+- **The handler.** It gets a `WsContext`:
+  - `Ctx`, the same `WebContext`;
+  - `ReceiveText(ms)`, `TimedOut()`, `LastStatus()`;
+  - `SendText`, `Ping`, `Close(code, reason)`;
+  - `IsClosed`, `Id`, `Subprotocol`.
+
+  When the handler returns, the server sends a Close 1000 if needed, then closes the connection.
+- **Options.** `WsWith(path, WsOptions.New(...)..., acceptor, handler)` sets the net-http session options: subprotocols, allowed origins, connection cap, message cap, write timeout.
+- **Pushing from elsewhere.** `WsSessions.Find(ws.Id())` reaches a session from another fiber or thread.
+
+**Pick a concurrent server.** A session holds its connection for as long as it lasts.
+- `ServeAsync*` parks the fiber, so a session costs no thread.
+- `ServeMt`, `ServeHttpsMt` and `MosaicServer` give each session its own thread.
+- `Serve` and `ServeHttps` handle one connection at a time, so an open session blocks every other client, as with `Sse`.
+
+On Windows (no OpenSSL session layer yet), an upgrade request gets a 501.
+
 ## Router matching rules
 
 | Pattern | Matches | Captures |
