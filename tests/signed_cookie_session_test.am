@@ -7,6 +7,7 @@ namespace Tests
 
 import Amalgame.Collections
 import Amalgame.String
+import Amalgame.Crypto
 import Amalgame.Net.Http
 import Amalgame.Web
 
@@ -297,6 +298,26 @@ public class Program {
             Console.WriteLine("[PASS] decoded session fields")
         } else {
             Console.WriteLine("[FAIL] decoded session fields wrong")
+        }
+
+        // ── 20. v0.45.2: payload parsed in place, signature compared in place ──
+        let odd: string = "a=1&&=x&noeq&b=&c=d=e&a=2"
+        let oddSig: string = Hmac.Sha256OfStrings("test-secret-key", odd)
+        let od: Session = store.Decode(odd + "." + oddSig)
+        if (od != null && od.Data.Size() == 3 && od.Get("a") == "2" && od.Get("b") == ""
+            && od.Has("b") && od.Get("c") == "d=e" && !od.Has("noeq") && !od.Has("")) {
+            Console.WriteLine("[PASS] payload edge cases (empty pair, empty key, no '=', '=' in value, last wins)")
+        } else {
+            Console.WriteLine("[FAIL] payload edge cases")
+        }
+        let lastC: string = String_Substring(oddSig, 63, 1)
+        var flip: string = "0"
+        if (lastC == "0") { flip = "1" }
+        let badSig: Session = store.Decode(odd + "." + String_Substring(oddSig, 0, 63) + flip)
+        if (badSig == null) {
+            Console.WriteLine("[PASS] last signature character checked")
+        } else {
+            Console.WriteLine("[FAIL] signature with a changed last character accepted")
         }
 
         Console.WriteLine("done")

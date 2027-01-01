@@ -104,7 +104,10 @@ public class SignedCookieSessionStore implements SessionStore {
         let dotIdx: int = sigStart - 1
         if (String_CharAt1(cookie_value, dotIdx) != ".") { return null }
         let payload: string = String_Substring(cookie_value, 0, dotIdx)
-        let given_sig: string = String_Substring(cookie_value, sigStart, 64)
+        // v0.45.2: the signature is the last 64 characters, read in
+        // place (only compared) instead of copied.
+        var given_sig: string = ""
+        @c { given_sig = cookie_value + sigStart; }
         let want_sig: string = Hmac.Sha256OfStrings(this.Secret, payload)
         if (!SignedCookieSessionStore.ConstantTimeEqualStr(want_sig, given_sig)) { return null }
         return Session.WithData("cookie", SignedCookieSessionStore.DeserializeData(payload), payload)
@@ -265,36 +268,42 @@ public class SignedCookieSessionStore implements SessionStore {
         return s
     }
 
+    // v0.45.2: walks raw in place (pair bounds and '=' found with
+    // strchr / memchr) instead of a Substring per pair plus a
+    // String_CharAt1 per character; only the key and the value are
+    // copied, into a small table. Same rules: pairs split on '&', the
+    // first '=' splits, a pair with an empty key or no '=' is skipped.
     private static Map<string, string> DeserializeData(string raw) {
-        let m: Map<string, string> = new Map<string, string>()
+        var m: Map<string, string> = null
+        @c { m = amalgame_nh_small_map(4); }
         let n: int = String_Length(raw)
         if (n == 0) { return m }
-        var start: int = 0
-        var i: int = 0
-        while (i <= n) {
-            let isEnd: bool = (i == n)
-            var sep: bool = false
-            if (!isEnd) {
-                let c: string = String_CharAt1(raw, i)
-                if (c == "&") { sep = true }
-            }
-            if (isEnd || sep) {
-                let pair: string = String_Substring(raw, start, i - start)
-                let pn: int = String_Length(pair)
-                var eq: int = -1
-                var j: int = 0
-                while (j < pn) {
-                    if (String_CharAt1(pair, j) == "=") { eq = j; j = pn }
-                    else { j = j + 1 }
+        var pos: int = 0
+        while (pos < n) {
+            var amp: int = n
+            var eq: int = -1
+            var k: string = ""
+            var v: string = ""
+            @c {
+                const char* ap = strchr(raw + pos, '&');
+                amp = ap ? (i64) (ap - raw) : n;
+                const char* ep = (const char*) memchr(raw + pos, '=', (size_t) (amp - pos));
+                eq = ep ? (i64) (ep - raw) : -1;
+                if (eq > pos) {
+                    char* kb = (char*) GC_MALLOC_ATOMIC((size_t) (eq - pos) + 1);
+                    memcpy(kb, raw + pos, (size_t) (eq - pos));
+                    kb[eq - pos] = 0;
+                    k = kb;
+                    if (amp > eq + 1) {
+                        char* vb = (char*) GC_MALLOC_ATOMIC((size_t) (amp - eq - 1) + 1);
+                        memcpy(vb, raw + eq + 1, (size_t) (amp - eq - 1));
+                        vb[amp - eq - 1] = 0;
+                        v = vb;
+                    }
                 }
-                if (eq > 0 && eq < pn) {
-                    let k: string = String_Substring(pair, 0, eq)
-                    let v: string = String_Substring(pair, eq + 1, pn - eq - 1)
-                    m.Set(k, v)
-                }
-                start = i + 1
             }
-            i = i + 1
+            if (eq > pos) { m.Set(k, v) }
+            pos = amp + 1
         }
         return m
     }
