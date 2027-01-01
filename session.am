@@ -124,6 +124,26 @@ public class Session {
         return s
     }
 
+    // v0.45.1: a session that holds `data`, decoded from a cookie
+    // payload `loaded`. Same fields as the constructor's, without its
+    // empty data table (the decoded one would replace it at once: two
+    // allocations saved per request). Keep in step with the constructor.
+    public static Session WithData(string id, Map<string, string> data, string loaded) {
+        var s: Session = null
+        @c { s = (Amalgame_Web_Session*) GC_MALLOC(sizeof(Amalgame_Web_Session)); }
+        s.Id        = id
+        s.Data      = data
+        s.CreatedAt = 0
+        s.TouchedAt = 0
+        s.MaxAgeSec = 86400
+        s.Mu        = Threading.MutexNew()
+        s.Loaded    = loaded
+        s.Pending   = false
+        s.Req       = null
+        s.Real      = null
+        return s
+    }
+
     // v0.44.0: the session the operations act on. A plain session
     // returns itself. A deferred one loads the store's session on the
     // first call (LoadSession: decode + verify the cookie, or a fresh

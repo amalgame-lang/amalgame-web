@@ -107,10 +107,7 @@ public class SignedCookieSessionStore implements SessionStore {
         let given_sig: string = String_Substring(cookie_value, sigStart, 64)
         let want_sig: string = Hmac.Sha256OfStrings(this.Secret, payload)
         if (!SignedCookieSessionStore.ConstantTimeEqualStr(want_sig, given_sig)) { return null }
-        let session = new Session("cookie")
-        session.Data = SignedCookieSessionStore.DeserializeData(payload)
-        session.Loaded = payload
-        return session
+        return Session.WithData("cookie", SignedCookieSessionStore.DeserializeData(payload), payload)
     }
 
     // ── AEAD encrypted path (v0.8.5) ─────────────────
@@ -147,10 +144,7 @@ public class SignedCookieSessionStore implements SessionStore {
         let res: AeadResult = Aead.OpenAes256Gcm(key, nonce, aad, ct)
         if (!res.Ok) { return null }
         let payload: string = Bytes.ToString(res.Plaintext)
-        let session = new Session("cookie")
-        session.Data = SignedCookieSessionStore.DeserializeData(payload)
-        session.Loaded = payload
-        return session
+        return Session.WithData("cookie", SignedCookieSessionStore.DeserializeData(payload), payload)
     }
 
     // ── SessionStore (v0.20.0 pipeline integration) ───
@@ -175,11 +169,46 @@ public class SignedCookieSessionStore implements SessionStore {
     // A configured Max-Age still re-sends it (sliding expiry).
     public void SaveSession(Session sess, HttpResponse resp) {
         let s: Session = sess.Resolve()   // v0.44.0: a deferred ctx.Session loads first
-        if (this.CookieMaxAge == 0
-            && SignedCookieSessionStore.SerializeData(s.Data) == s.Loaded) {
-            return
+        if (this.CookieMaxAge == 0) {
+            // v0.45.1: compared in place, without building the payload
+            // string on every request; a table it cannot read in place
+            // falls back to the string comparison.
+            let same: int = SignedCookieSessionStore.SameAsLoaded(s.Data, s.Loaded)
+            if (same == 1) { return }
+            if (same < 0 && SignedCookieSessionStore.SerializeData(s.Data) == s.Loaded) { return }
         }
         resp.SetCookie(this.MakeCookie(s))
+    }
+
+    // v0.45.1: 1 when SerializeData(d) equals `loaded`, 0 when it does
+    // not, -1 when unsure (a null key or value, or no table). Walks the
+    // table in the order SerializeData uses (its slots, as Keys()) and
+    // matches "k=v" pairs joined by "&" against `loaded`, allocating
+    // nothing: the same answer as the string comparison.
+    public static int SameAsLoaded(Map<string, string> d, string loaded) {
+        @c {
+            AmalgameMap* m = (AmalgameMap*) d;
+            if (!m) return (i64) -1;
+            const char* p = loaded ? (const char*) loaded : "";
+            int first = 1;
+            for (int i = 0; i < m->capacity; i++) {
+                if (m->entries[i].used != AMMAP_OCCUPIED) continue;
+                const char* k = (const char*) m->entries[i].key;
+                const char* v = (const char*) m->entries[i].value;
+                if (!k || !v) return (i64) -1;
+                if (!first) { if (*p != '&') return (i64) 0; p++; }
+                first = 0;
+                size_t kl = strlen(k);
+                if (strncmp(p, k, kl) != 0) return (i64) 0;
+                p += kl;
+                if (*p != '=') return (i64) 0;
+                p++;
+                size_t vl = strlen(v);
+                if (strncmp(p, v, vl) != 0) return (i64) 0;
+                p += vl;
+            }
+            return (i64) (*p == '\0' ? 1 : 0);
+        }
     }
 
     // ── MakeCookie — wraps Encode in a Cookie object ─

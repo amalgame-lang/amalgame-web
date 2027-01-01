@@ -224,6 +224,85 @@ public class Program {
             Console.WriteLine("[FAIL] FromMap encrypted flag wrong")
         }
 
+        // ── 17. SameAsLoaded answers like the payload comparison (v0.45.1)
+        // Encode = payload + "." + 64-hex signature, so the payload is the
+        // exact SerializeData output SaveSession used to compare against.
+        let st = new SignedCookieSessionStore("k17")
+        let m0 = new Session("x")
+        let p0: string = Program.PayloadOf(st.Encode(m0))
+        let m3 = new Session("x")
+        m3.Set("user_id", "42")
+        m3.Set("role", "admin")
+        m3.Set("locale", "fr-FR")
+        // A decoded table may order its keys unlike the session that
+        // wrote the cookie (the old string comparison saw that too): the
+        // cookie settles after one round trip, so compare against that.
+        let c3: string = st.Encode(st.Decode(st.Encode(m3)))
+        let q3: string = Program.PayloadOf(st.Encode(m3))   // m3's own order
+        let p3: string = Program.PayloadOf(c3)
+        let d3: Session = st.Decode(c3)
+        var ok17: bool = SignedCookieSessionStore.SameAsLoaded(m0.Data, p0) == 1
+            && SignedCookieSessionStore.SameAsLoaded(m0.Data, "") == 1
+            && SignedCookieSessionStore.SameAsLoaded(m3.Data, q3) == 1
+            && SignedCookieSessionStore.SameAsLoaded(d3.Data, d3.Loaded) == 1
+            && SignedCookieSessionStore.SameAsLoaded(m3.Data, q3 + "&x=1") == 0
+            && SignedCookieSessionStore.SameAsLoaded(m3.Data, String_Substring(q3, 0, String_Length(q3) - 1)) == 0
+            && SignedCookieSessionStore.SameAsLoaded(m3.Data, "") == 0
+            && SignedCookieSessionStore.SameAsLoaded(m0.Data, "a=b") == 0
+        d3.Set("role", "user")
+        ok17 = ok17 && SignedCookieSessionStore.SameAsLoaded(d3.Data, d3.Loaded) == 0
+        d3.Set("role", "admin")
+        ok17 = ok17 && SignedCookieSessionStore.SameAsLoaded(d3.Data, d3.Loaded) == 1
+        d3.Delete("locale")
+        ok17 = ok17 && SignedCookieSessionStore.SameAsLoaded(d3.Data, d3.Loaded) == 0
+        d3.Set("locale", "fr-FR")
+        // same pairs again; the slot order may differ after delete + re-add,
+        // so compare with what Encode writes for it now
+        ok17 = ok17 && SignedCookieSessionStore.SameAsLoaded(d3.Data, Program.PayloadOf(st.Encode(d3))) == 1
+        // a value or key holding the separators still compares byte for byte
+        let m4 = new Session("x")
+        m4.Set("a", "b&c=d")
+        ok17 = ok17 && SignedCookieSessionStore.SameAsLoaded(m4.Data, "a=b&c=d") == 1
+            && SignedCookieSessionStore.SameAsLoaded(m4.Data, "a=b&c=e") == 0
+        if (ok17) {
+            Console.WriteLine("[PASS] SameAsLoaded matches the payload comparison")
+        } else {
+            Console.WriteLine("[FAIL] SameAsLoaded differs from the payload comparison")
+        }
+
+        // ── 18. SaveSession: Set-Cookie only when the data changed ───
+        let sv: Session = st.Decode(c3)
+        let ra = HttpResponse.New()
+        st.SaveSession(sv, ra)
+        sv.Set("role", "admin")                  // same value: unchanged
+        let rb = HttpResponse.New()
+        st.SaveSession(sv, rb)
+        sv.Data.Set("role", "root")              // direct write to Data, no method
+        let rc = HttpResponse.New()
+        st.SaveSession(sv, rc)
+        let fresh = new Session("x")             // empty, never sent
+        let rd = HttpResponse.New()
+        st.SaveSession(fresh, rd)
+        if (!ra.Headers.Has("Set-Cookie") && !rb.Headers.Has("Set-Cookie")
+            && rc.Headers.Has("Set-Cookie") && !rd.Headers.Has("Set-Cookie")) {
+            Console.WriteLine("[PASS] SaveSession sends the cookie only on a change")
+        } else {
+            Console.WriteLine("[FAIL] SaveSession cookie decision wrong")
+        }
+
+        // ── 19. A decoded session is a complete session ──────────────
+        let dd: Session = st.Decode(st.Encode(m3))
+        if (dd.Id == "cookie" && dd.MaxAgeSec == 86400 && !dd.Pending && dd.IsLoaded()
+            && dd.Data.Size() == 3 && dd.Resolve() == dd) {
+            Console.WriteLine("[PASS] decoded session fields")
+        } else {
+            Console.WriteLine("[FAIL] decoded session fields wrong")
+        }
+
         Console.WriteLine("done")
+    }
+    // The payload part of an encoded signed cookie ("payload.<64 hex>").
+    public static string PayloadOf(string cookie) {
+        return String_Substring(cookie, 0, String_Length(cookie) - 65)
     }
 }
