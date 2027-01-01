@@ -410,8 +410,17 @@ build_and_run() {
         -lgc -lm -lz -lssl -lcrypto -lpthread -o "$BUILD_DIR/$name" 2>"$BUILD_DIR/gcc-last.log" || true
     head -10 "$BUILD_DIR/gcc-last.log"
     [ -x "$BUILD_DIR/$name" ] || { echo -e "${RED}${name} build failed${NC}"; exit 1; }
-    [ "${3:-}" = "norun" ] || "$BUILD_DIR/$name"
+    [ "${3:-}" = "norun" ] && return 0
+    # The test programs report a failed check as a "[FAIL] …" line and
+    # still exit 0: count those lines, so a failed check fails the run.
+    "$BUILD_DIR/$name" | tee "$BUILD_DIR/$name.out"
+    local rc=${PIPESTATUS[0]}
+    [ "$rc" -eq 0 ] || { echo -e "${RED}${name} exited with status ${rc}${NC}"; exit "$rc"; }
+    local n
+    n=$(grep -c '^\[FAIL\]' "$BUILD_DIR/$name.out" || true)
+    [ "$n" -eq 0 ] || FAILED_TESTS+=("${name}: ${n}")
 }
+FAILED_TESTS=()
 
 build_and_run template_test              tests/template_test.am
 build_and_run compress_test              tests/compress_test.am
@@ -449,6 +458,12 @@ if command -v python3 >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1; the
     done
 else
     echo "[SKIP] ws route e2e (python3 or openssl missing)"
+fi
+
+if [ ${#FAILED_TESTS[@]} -gt 0 ]; then
+    echo -e "\n${RED}Failed checks ([FAIL] lines):${NC}"
+    printf '  %s\n' "${FAILED_TESTS[@]}"
+    exit 1
 fi
 
 echo -e "\n${GREEN}All tests completed${NC}"
