@@ -128,15 +128,61 @@ public class Session {
     // payload `loaded`. Same fields as the constructor's, without its
     // empty data table (the decoded one would replace it at once: two
     // allocations saved per request). Keep in step with the constructor.
+    //
+    // v0.45.4: `data` may be null: the session then gets an empty
+    // small table, to fill through s.Data. The session, its mutex and
+    // that table share one allocation when the collector recognizes
+    // interior pointers (bdwgc's default). The mutex only sits in the
+    // block where a default pthread mutex holds nothing outside its own
+    // bytes and needs no pthread_mutex_destroy (glibc, musl, bionic,
+    // macOS), which also drops the mutex finalizer; elsewhere (FreeBSD
+    // allocates on init, winpthreads on first lock) it keeps its own
+    // finalized allocation. A table that grows moves out of the block;
+    // nothing frees or reallocates a Map table, so the block only keeps
+    // a few unused bytes. Without interior pointers each part is
+    // allocated on its own, as before.
     public static Session WithData(string id, Map<string, string> data, string loaded) {
         var s: Session = null
-        @c { s = (Amalgame_Web_Session*) GC_MALLOC(sizeof(Amalgame_Web_Session)); }
+        @c {
+            int inl = GC_get_all_interior_pointers();
+            #if defined(__linux__) || defined(__APPLE__)
+            int inlMu = inl;
+            #else
+            int inlMu = 0;
+            #endif
+            int inlMap = inl && data == NULL;
+            size_t so = (sizeof(Amalgame_Web_Session) + 15) & ~(size_t) 15;
+            size_t mo = inlMu ? ((sizeof(AmalgameMutex) + 15) & ~(size_t) 15) : 0;
+            size_t to = inlMap ? sizeof(AmalgameMap) + sizeof(AmalgameMapEntry) * 4 : 0;
+            char* blk = (char*) GC_MALLOC(so + mo + to);
+            s = (Amalgame_Web_Session*) blk;
+            if (inlMu) {
+                AmalgameMutex* mu = (AmalgameMutex*) (void*) (blk + so);
+                pthread_mutex_init(&mu->mutex, NULL);
+                mu->initialised = 1;
+                s->Mu = mu;
+            } else {
+                s->Mu = Amalgame_Threading_MutexNew();
+            }
+            if (data == NULL) {
+                if (inlMap) {
+                    AmalgameMap* m = (AmalgameMap*) (void*) (blk + so + mo);
+                    m->capacity   = 4;
+                    m->size       = 0;
+                    m->tombstones = 0;
+                    m->entries    = (AmalgameMapEntry*) (void*) (m + 1);
+                    memset(m->entries, 0, sizeof(AmalgameMapEntry) * 4);
+                    data = m;
+                } else {
+                    data = amalgame_nh_small_map(4);
+                }
+            }
+        }
         s.Id        = id
         s.Data      = data
         s.CreatedAt = 0
         s.TouchedAt = 0
         s.MaxAgeSec = 86400
-        s.Mu        = Threading.MutexNew()
         s.Loaded    = loaded
         s.Pending   = false
         s.Req       = null
