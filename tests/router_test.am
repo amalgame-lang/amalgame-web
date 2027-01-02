@@ -164,6 +164,29 @@ public class Program {
             Console.WriteLine("[FAIL] FromMap shape: " + store3.CookieName)
         }
 
+        // v0.45.3: WebContext's three tables share one block; each grows
+        // on its own past it and survives collections. SplitPath's list
+        // grows past its 8 first slots.
+        let gc = new WebContext()
+        for gi in 0..30 {
+            gc.Params.Set("p" + String_FromInt(gi), "a" + String_FromInt(gi))
+            gc.State.Set("s" + String_FromInt(gi), "b" + String_FromInt(gi))
+            gc.Query.Set("q" + String_FromInt(gi), "c" + String_FromInt(gi))
+            @c { GC_gcollect(); }
+        }
+        var ctxOk: bool = gc.Params.Size() == 30 && gc.State.Size() == 30 && gc.Query.Size() == 30
+        for gj in 0..30 {
+            if (gc.Param("p" + String_FromInt(gj)) != "a" + String_FromInt(gj)) { ctxOk = false }
+            if (gc.StateOf("s" + String_FromInt(gj)) != "b" + String_FromInt(gj)) { ctxOk = false }
+            if (gc.QueryParam("q" + String_FromInt(gj)) != "c" + String_FromInt(gj)) { ctxOk = false }
+        }
+        let segs: List<string> = Route.SplitPath("/a/b/c/d/e/f/g/h/i/j/k/l")
+        if (ctxOk && segs.Count() == 12 && segs.Get(0) == "a" && segs.Get(11) == "l") {
+            Console.WriteLine("[PASS] WebContext tables and SplitPath grow past their first block")
+        } else {
+            Console.WriteLine("[FAIL] WebContext tables or SplitPath lost entries while growing")
+        }
+
         Console.WriteLine("done")
     }
 }

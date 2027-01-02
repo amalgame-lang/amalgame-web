@@ -116,7 +116,7 @@ public class Route {
     public static List<string> SplitPath(string path) {
         var parts: List<string> = null
         // v0.43.0: 8-slot list (the default reserves 64 slots per call).
-        @c { parts = AmalgameList_newWithCapacity(8); }
+        @c { parts = amalgame_nh_small_list(8); }   // v0.45.3: one allocation
         let n: int = String_Length(path)
         if (n == 0) { return parts }
         var start: int = 0

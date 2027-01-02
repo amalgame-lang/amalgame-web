@@ -63,10 +63,12 @@ jobs:
       # HttpsH1Server.ServePool, added in net-http v0.29.0, and v0.43.0+
       # uses amalgame_nh_small_map from net-http v0.33.0 — building
       # against an older net-http leaves those symbols undefined at link.
+      # v0.45.3+ uses amalgame_nh_small_maps / amalgame_nh_small_list
+      # from net-http v0.38.4.
       - uses: actions/checkout@v4
         with:
           repository: amalgame-lang/amalgame-net-http
-          ref: v0.38.1
+          ref: v0.38.4
           path: amalgame-net-http
 
       # v0.17.0+: OAuth2Client hits HTTPS endpoints via
