@@ -320,6 +320,47 @@ public class Program {
             Console.WriteLine("[FAIL] signature with a changed last character accepted")
         }
 
+        // ── 21. v0.45.4: session, mutex and table in one block ──
+        // 40 pairs grow the table out of the block; a 63- and a 64-byte
+        // key sit on either side of the stack buffer; collections run
+        // while the decoded sessions are in use.
+        var big: string = "k63=" + String_Repeat("x", 59) + "&" + String_Repeat("y", 64) + "=long"
+        var bi: int = 0
+        while (bi < 40) {
+            big = big + "&p" + String_FromInt(bi) + "=v" + String_FromInt(bi)
+            bi = bi + 1
+        }
+        let bigSig: string = Hmac.Sha256OfStrings("test-secret-key", big)
+        var bigOk: bool = true
+        var round: int = 0
+        while (round < 20) {
+            let bs: Session = store.Decode(big + "." + bigSig)
+            @c { GC_gcollect(); }
+            if (bs == null || bs.Data.Size() != 42) { bigOk = false }
+            else {
+                if (bs.Get("p0") != "v0" || bs.Get("p39") != "v39") { bigOk = false }
+                if (bs.Get("k63") != String_Repeat("x", 59)) { bigOk = false }
+                if (bs.Get(String_Repeat("y", 64)) != "long") { bigOk = false }
+                bs.Set("extra", "e")
+                bs.Delete("p1")
+                @c { GC_gcollect(); }
+                if (bs.Get("extra") != "e" || bs.Has("p1") || bs.Data.Size() != 42) { bigOk = false }
+            }
+            round = round + 1
+        }
+        if (bigOk) {
+            Console.WriteLine("[PASS] decoded session table grows past its first block, long keys kept")
+        } else {
+            Console.WriteLine("[FAIL] decoded session with 42 pairs")
+        }
+        let emptyS: Session = Session.WithData("x", null, "")
+        emptyS.Set("a", "1")
+        if (emptyS.Get("a") == "1" && emptyS.Data.Size() == 1 && emptyS.Id == "x") {
+            Console.WriteLine("[PASS] WithData with a null table gets an empty one")
+        } else {
+            Console.WriteLine("[FAIL] WithData with a null table")
+        }
+
         Console.WriteLine("done")
     }
     // The payload part of an encoded signed cookie ("payload.<64 hex>").

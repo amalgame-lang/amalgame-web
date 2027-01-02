@@ -110,7 +110,9 @@ public class SignedCookieSessionStore implements SessionStore {
         @c { given_sig = cookie_value + sigStart; }
         let want_sig: string = Hmac.Sha256OfStrings(this.Secret, payload)
         if (!SignedCookieSessionStore.ConstantTimeEqualStr(want_sig, given_sig)) { return null }
-        return Session.WithData("cookie", SignedCookieSessionStore.DeserializeData(payload), payload)
+        let s: Session = Session.WithData("cookie", null, payload)   // v0.45.4: one block
+        SignedCookieSessionStore.DeserializeInto(s.Data, payload)
+        return s
     }
 
     // ── AEAD encrypted path (v0.8.5) ─────────────────
@@ -147,7 +149,9 @@ public class SignedCookieSessionStore implements SessionStore {
         let res: AeadResult = Aead.OpenAes256Gcm(key, nonce, aad, ct)
         if (!res.Ok) { return null }
         let payload: string = Bytes.ToString(res.Plaintext)
-        return Session.WithData("cookie", SignedCookieSessionStore.DeserializeData(payload), payload)
+        let s: Session = Session.WithData("cookie", null, payload)   // v0.45.4: one block
+        SignedCookieSessionStore.DeserializeInto(s.Data, payload)
+        return s
     }
 
     // ── SessionStore (v0.20.0 pipeline integration) ───
@@ -273,39 +277,41 @@ public class SignedCookieSessionStore implements SessionStore {
     // String_CharAt1 per character; only the key and the value are
     // copied, into a small table. Same rules: pairs split on '&', the
     // first '=' splits, a pair with an empty key or no '=' is skipped.
-    private static Map<string, string> DeserializeData(string raw) {
-        var m: Map<string, string> = null
-        @c { m = amalgame_nh_small_map(4); }
+    //
+    // v0.45.4: fills the table it is given (the session's own, built in
+    // the session's block by Session.WithData) instead of making one,
+    // and a key of up to 63 bytes is staged on the stack: the Map
+    // copies every key it inserts (since amc 0.8.23), so a heap copy
+    // of the key was thrown away at once. One allocation left per pair:
+    // its value.
+    private static void DeserializeInto(Map<string, string> m, string raw) {
         let n: int = String_Length(raw)
-        if (n == 0) { return m }
         var pos: int = 0
         while (pos < n) {
             var amp: int = n
-            var eq: int = -1
-            var k: string = ""
-            var v: string = ""
             @c {
                 const char* ap = strchr(raw + pos, '&');
                 amp = ap ? (i64) (ap - raw) : n;
                 const char* ep = (const char*) memchr(raw + pos, '=', (size_t) (amp - pos));
-                eq = ep ? (i64) (ep - raw) : -1;
+                i64 eq = ep ? (i64) (ep - raw) : -1;
                 if (eq > pos) {
-                    char* kb = (char*) GC_MALLOC_ATOMIC((size_t) (eq - pos) + 1);
-                    memcpy(kb, raw + pos, (size_t) (eq - pos));
-                    kb[eq - pos] = 0;
-                    k = kb;
+                    size_t kl = (size_t) (eq - pos);
+                    char kst[64];
+                    char* kb = kl < sizeof kst ? kst : (char*) GC_MALLOC_ATOMIC(kl + 1);
+                    memcpy(kb, raw + pos, kl);
+                    kb[kl] = 0;
+                    code_string v = "";
                     if (amp > eq + 1) {
                         char* vb = (char*) GC_MALLOC_ATOMIC((size_t) (amp - eq - 1) + 1);
                         memcpy(vb, raw + eq + 1, (size_t) (amp - eq - 1));
                         vb[amp - eq - 1] = 0;
                         v = vb;
                     }
+                    AmalgameMap_set(m, kb, (void*) v);
                 }
             }
-            if (eq > pos) { m.Set(k, v) }
             pos = amp + 1
         }
-        return m
     }
 
     // ── Internal: constant-time string compare ───────
